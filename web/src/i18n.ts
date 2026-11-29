@@ -439,6 +439,7 @@ const dict: Record<Lang, Record<string, string>> = {
     notConfigured: '未配置通道',
     noAlertHistory: '暂无告警记录。',
     noTelemetry: '当前时间窗口暂无监控采样数据。配置并应用通道后，采集服务会每 15 秒自动上报。',
+    collectErrTitle: '采集暂停',
     msgRuleSaved: '策略 {name} 已保存。',
     msgFeishuSent: '飞书测试消息已发送。',
 
@@ -871,6 +872,7 @@ const dict: Record<Lang, Record<string, string>> = {
     notConfigured: 'No channel configured',
     noAlertHistory: 'No alert records.',
     noTelemetry: 'No telemetry samples in the selected window yet. Once channels are applied, the agent reports every 15s.',
+    collectErrTitle: 'Collector paused',
     msgRuleSaved: 'Policy {name} saved.',
     msgFeishuSent: 'Test Feishu message sent.',
 

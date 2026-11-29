@@ -546,15 +546,19 @@ func (s *Server) handleOverview(w http.ResponseWriter, r *http.Request, _ sessio
 			agentOK = true
 		}
 	}
+	collectErr, _, _ := s.store.GetKV("collect_error")
+	collectErrTS, _, _ := s.store.GetKV("collect_error_ts_ms")
 	writeJSONResp(w, http.StatusOK, map[string]any{
-		"active_profile": active,
-		"profile_count":  len(profiles),
-		"failover":       foState,
-		"agent_online":   agentOK,
-		"demo_mode":      s.cfg.DemoMode,
-		"sites":          siteCards,
-		"recent_events":  events,
-		"overall":        telemetry.SummarizeWindow(latestSamples, events),
+		"active_profile":      active,
+		"profile_count":       len(profiles),
+		"failover":            foState,
+		"agent_online":        agentOK,
+		"demo_mode":           s.cfg.DemoMode,
+		"sites":               siteCards,
+		"recent_events":       events,
+		"overall":             telemetry.SummarizeWindow(latestSamples, events),
+		"collect_error":       collectErr,
+		"collect_error_ts_ms": collectErrTS,
 	})
 }
 

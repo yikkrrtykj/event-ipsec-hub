@@ -224,6 +224,14 @@ onBeforeUnmount(() => {
         </div>
       </div>
 
+      <!-- Collector failure explanation: replaces the misleading silent "waiting for data" state -->
+      <div v-if="overview.collect_error" class="alert-banner alert-warn">
+        <div class="row">
+          <StatusDot state="warn" :label="t('collectErrTitle')" />
+          <span>{{ overview.collect_error }}</span>
+        </div>
+      </div>
+
       <!-- Overall Diagnosis Notice (shown prominently only for active warning/critical faults) -->
       <div
         v-if="(overview.overall.severity === 'warning' || overview.overall.severity === 'critical') && siteRows.length > 0"

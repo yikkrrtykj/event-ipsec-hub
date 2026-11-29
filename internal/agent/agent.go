@@ -712,6 +712,24 @@ func (d *Daemon) tunnelDiagnostics(ctx context.Context, siteID string) map[strin
 	return res
 }
 
+// recordCollectResult persists the last telemetry collection outcome so the Web console can
+// explain *why* a tunnel shows "waiting for data" instead of staying silent.
+func (d *Daemon) recordCollectResult(err error) {
+	if d.store == nil {
+		return
+	}
+	if err == nil {
+		_ = d.store.SetKV("collect_error", "")
+		return
+	}
+	detail := err.Error()
+	if se, ok := secureio.AsStop(err); ok && se.Detail != "" {
+		detail = se.Detail
+	}
+	_ = d.store.SetKV("collect_error", detail)
+	_ = d.store.SetKV("collect_error_ts_ms", strconv.FormatInt(time.Now().UnixMilli(), 10))
+}
+
 // Serve runs the Unix Socket RPC server, periodic 4-layer collector, and retention pruner.
 func (d *Daemon) Serve(ctx context.Context) error {
 	srv := &rpc.Server{
@@ -731,7 +749,7 @@ func (d *Daemon) Serve(ctx context.Context) error {
 			case <-ctx.Done():
 				return
 			case <-ticker.C:
-				_ = d.CollectOnce(ctx)
+				d.recordCollectResult(d.CollectOnce(ctx))
 			case <-pruneTicker.C:
 				if d.store != nil {
 					days := d.cfg.RetentionDays

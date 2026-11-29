@@ -32,7 +32,7 @@ import (
 	webassets "github.com/yikkrrtykj/event-ipsec-hub/web"
 )
 
-var Version = "4.2.8"
+var Version = "4.2.9"
 
 const (
 	DefaultProfiles = "/etc/ipsecvpn/profiles"
