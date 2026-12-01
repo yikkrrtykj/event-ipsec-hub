@@ -34,6 +34,9 @@ func (f *fakeAgent) Call(_ context.Context, method string, _ any, out any) error
 	case "hub.tunnel_diagnostics":
 		b, _ := json.Marshal(map[string]any{"site_id": "ob-venue-1", "ike_state": 1, "child_state": 1, "swanctl_sas": "ESTABLISHED", "strongswan_logs": "IKE_SA established"})
 		return json.Unmarshal(b, out)
+	case "hub.probe_ping":
+		b, _ := json.Marshal(map[string]any{"status": "PASS", "site_id": "ob-venue-1", "target": "169.254.201.2", "source_ip": "169.254.201.1", "xfrm_interface": "ivp000000ca", "count": 3, "loss_pct": 0.0, "avg_rtt_ms": 12.5, "raw_output": "3 packets transmitted, 3 received"})
+		return json.Unmarshal(b, out)
 	default:
 		b, _ := json.Marshal(map[string]any{"status": "PASS"})
 		return json.Unmarshal(b, out)
@@ -194,6 +197,17 @@ func TestWebAPIEndToEndLoginProfileExportAndTimeline(t *testing.T) {
 	_ = json.NewDecoder(resp.Body).Decode(&tdiag)
 	if resp.StatusCode != http.StatusOK || tdiag["swanctl_sas"] != "ESTABLISHED" {
 		t.Fatalf("GET /api/v1/tunnels/ob-venue-1/diagnostics unexpected: %d %+v", resp.StatusCode, tdiag)
+	}
+
+	resp = postJSON("/api/v1/tunnels/ob-venue-1/ping", map[string]any{"target": "169.254.201.2", "count": 3})
+	var pRes map[string]any
+	_ = json.NewDecoder(resp.Body).Decode(&pRes)
+	if resp.StatusCode != http.StatusOK || pRes["status"] != "PASS" {
+		t.Fatalf("POST /api/v1/tunnels/ob-venue-1/ping unexpected: %d %+v", resp.StatusCode, pRes)
+	}
+	resp = postJSON("/api/v1/tunnels/ob-venue-1/ping", map[string]any{"target": "invalid-ip"})
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected 400 on invalid ping target IP, got %d", resp.StatusCode)
 	}
 
 	// Overview includes site metadata (peer IP & LAN CIDRs) from active profile

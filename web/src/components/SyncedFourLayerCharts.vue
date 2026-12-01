@@ -2,7 +2,7 @@
 import { nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import * as echarts from 'echarts'
 import { fmtTime, type MetricSample, type TimelineEvent } from '../api'
-import { causeLabel, lang, t } from '../i18n'
+import { causeLabel, eventCategoryLabel, lang, t } from '../i18n'
 import { theme } from '../theme'
 
 const props = defineProps<{
@@ -19,9 +19,15 @@ const hovered = ref<MetricSample | null>(null)
 
 let charts: echarts.ECharts[] = []
 
-function buildMarkLines(times: string[], samples: MetricSample[], events: TimelineEvent[], showLabels: boolean) {
+function buildMarkLines(
+  times: string[],
+  samples: MetricSample[],
+  events: TimelineEvent[],
+  showLabels: boolean,
+  isDark: boolean
+) {
   if (!samples.length || !events.length) return []
-  const minGap = Math.max(2, Math.floor(samples.length * 0.12))
+  const minGap = Math.max(3, Math.floor(samples.length * 0.16))
   const mapped = events.map((ev) => {
     let bestIdx = 0
     let bestDiff = Infinity
@@ -45,13 +51,48 @@ function buildMarkLines(times: string[], samples: MetricSample[], events: Timeli
     if (canLabel) lastLabeledIdx = bestIdx
     lines.push({
       xAxis: times[bestIdx],
-      lineStyle: { color, type: 'dashed', width: 1.3 },
+      lineStyle: { color, type: 'dashed', width: 1.4 },
       label: canLabel
-        ? { show: true, formatter: ev.category, color, fontSize: 10, position: 'insideEndTop' }
+        ? {
+            show: true,
+            rotate: 0,
+            position: 'end',
+            distance: 6,
+            formatter: eventCategoryLabel(ev.category),
+            color,
+            backgroundColor: isDark ? '#141418' : '#ffffff',
+            borderColor: color,
+            borderWidth: 1,
+            borderRadius: 4,
+            padding: [2, 5],
+            fontSize: 10
+          }
         : { show: false }
     })
   }
   return lines
+}
+
+function buildOutageAreas(times: string[], samples: MetricSample[]) {
+  if (samples.length < 2) return []
+  const areas: any[] = []
+  let startIdx = -1
+  for (let i = 0; i < samples.length; i++) {
+    const s = samples[i]
+    const down = s.l2_ike_state === 0 || s.l2_child_state === 0 || s.l4_udp_state === 0 || s.l1_outer_state === 0
+    if (down && startIdx < 0) {
+      startIdx = i
+    } else if (!down && startIdx >= 0) {
+      areas.push([{ xAxis: times[startIdx] }, { xAxis: times[i] }])
+      startIdx = -1
+    }
+  }
+  if (startIdx >= 0) {
+    const endIdx = samples.length - 1
+    const fromIdx = startIdx === endIdx && startIdx > 0 ? startIdx - 1 : startIdx
+    areas.push([{ xAxis: times[fromIdx] }, { xAxis: times[endIdx] }])
+  }
+  return areas
 }
 
 function renderCharts() {
@@ -67,8 +108,21 @@ function renderCharts() {
 
   const samples = props.samples || []
   const times = samples.map((s) => fmtTime(s.ts_ms))
-  const markLinesLabeled = buildMarkLines(times, samples, props.events || [], true)
-  const markLinesPlain = buildMarkLines(times, samples, props.events || [], false)
+  const markLinesLabeled = buildMarkLines(times, samples, props.events || [], true, isDark)
+  const markLinesPlain = buildMarkLines(times, samples, props.events || [], false, isDark)
+  const outageAreas = buildOutageAreas(times, samples)
+  const outageBg = isDark ? 'rgba(239, 68, 68, 0.18)' : 'rgba(239, 68, 68, 0.12)'
+  const plainMarkArea = outageAreas.length
+    ? { silent: true, itemStyle: { color: outageBg }, label: { show: false }, data: outageAreas }
+    : undefined
+  const labeledMarkArea = outageAreas.length
+    ? {
+        silent: true,
+        itemStyle: { color: outageBg },
+        label: { show: true, position: 'insideTop', color: '#ef4444', fontSize: 10.5, formatter: () => t('outageAreaLabel') },
+        data: outageAreas
+      }
+    : undefined
   if (samples.length) {
     if (props.focusTsMs && props.focusTsMs > 0) {
       let best = samples[0]
@@ -88,7 +142,7 @@ function renderCharts() {
     hovered.value = null
   }
 
-  const baseGrid = { left: 60, right: 54, top: 52, bottom: 26 }
+  const baseGrid = { left: 60, right: 54, top: 58, bottom: 26 }
   const axisLabel = { color: axisColor, fontSize: 11 }
   const splitLine = { lineStyle: { color: splitColor } }
   const axisLine = { lineStyle: { color: axisLineColor } }
@@ -98,6 +152,19 @@ function renderCharts() {
     borderColor: tipBorder,
     borderWidth: 1,
     textStyle: { color: tipText, fontSize: 12 }
+  }
+  const tunnelTooltip = {
+    ...tooltip,
+    formatter: (params: any) => {
+      if (!Array.isArray(params) || !params.length) return ''
+      const title = params[0].axisValueLabel || ''
+      const lines = params.map((p: any) => {
+        const val = typeof p.value === 'object' && p.value !== null ? p.value.value : p.value
+        const text = val === 1 ? t('stOnline') : val === 0 ? t('stOffline') : t('stUnknown')
+        return `${p.marker} ${p.seriesName}: <strong>${text}</strong>`
+      })
+      return `${title}<br/>${lines.join('<br/>')}`
+    }
   }
 
   charts[0].setOption({
@@ -115,17 +182,19 @@ function renderCharts() {
         name: t('seriesOuterRtt'),
         type: 'line',
         smooth: true,
+        connectNulls: false,
         showSymbol: false,
         lineStyle: { width: 1.8 },
         itemStyle: { color: isDark ? '#fafafa' : '#18181b' },
-        data: samples.map((s) => Number(s.l1_outer_rtt_ms.toFixed(1))),
-        markLine: { silent: true, symbol: 'none', data: markLinesLabeled }
+        data: samples.map((s) => (s.l1_outer_state === 0 ? null : Number(s.l1_outer_rtt_ms.toFixed(1)))),
+        markLine: { silent: true, symbol: 'none', data: markLinesLabeled },
+        markArea: plainMarkArea
       },
       {
         name: t('seriesOuterLoss'),
         type: 'bar',
         yAxisIndex: 1,
-        itemStyle: { color: 'rgba(239, 68, 68, 0.5)' },
+        itemStyle: { color: 'rgba(239, 68, 68, 0.55)' },
         data: samples.map((s) => Number((s.l1_outer_loss * 100).toFixed(1)))
       }
     ]
@@ -134,7 +203,7 @@ function renderCharts() {
   charts[1].setOption({
     backgroundColor: 'transparent',
     title: { text: t('chartL2Title'), left: 8, top: 4, textStyle: { color: titleColor, fontSize: 12.5, fontWeight: 600 } },
-    tooltip,
+    tooltip: tunnelTooltip,
     grid: { ...baseGrid, left: 68 },
     xAxis: { type: 'category', data: times, axisLabel, axisLine, axisPointer: { show: true } },
     yAxis: {
@@ -155,20 +224,30 @@ function renderCharts() {
         name: 'IKE SA',
         type: 'line',
         step: 'end',
-        showSymbol: false,
+        showSymbol: true,
         lineStyle: { width: 2 },
+        areaStyle: { color: isDark ? 'rgba(16, 185, 129, 0.10)' : 'rgba(16, 185, 129, 0.08)' },
         itemStyle: { color: '#10b981' },
-        data: samples.map((s) => s.l2_ike_state),
-        markLine: { silent: true, symbol: 'none', data: markLinesPlain }
+        data: samples.map((s) => ({
+          value: s.l2_ike_state,
+          symbolSize: s.l2_ike_state === 0 ? 7 : 0,
+          itemStyle: s.l2_ike_state === 0 ? { color: '#ef4444' } : undefined
+        })),
+        markLine: { silent: true, symbol: 'none', data: markLinesPlain },
+        markArea: labeledMarkArea
       },
       {
         name: 'IPsec SA',
         type: 'line',
         step: 'end',
-        showSymbol: false,
+        showSymbol: true,
         lineStyle: { width: 1.8, type: 'dashed' },
         itemStyle: { color: '#0284c7' },
-        data: samples.map((s) => s.l2_child_state)
+        data: samples.map((s) => ({
+          value: s.l2_child_state,
+          symbolSize: s.l2_child_state === 0 ? 7 : 0,
+          itemStyle: s.l2_child_state === 0 ? { color: '#ef4444' } : undefined
+        }))
       }
     ]
   }, true)
@@ -193,7 +272,8 @@ function renderCharts() {
         areaStyle: { opacity: isDark ? 0.14 : 0.08 },
         itemStyle: { color: '#10b981' },
         data: samples.map((s) => Number((s.l3_rx_bps / 1_000_000).toFixed(2))),
-        markLine: { silent: true, symbol: 'none', data: markLinesPlain }
+        markLine: { silent: true, symbol: 'none', data: markLinesPlain },
+        markArea: plainMarkArea
       },
       {
         name: t('seriesTxBw'),
@@ -230,20 +310,23 @@ function renderCharts() {
         name: t('seriesUdpRtt'),
         type: 'line',
         smooth: true,
+        connectNulls: false,
         showSymbol: false,
         lineStyle: { width: 1.8 },
         itemStyle: { color: '#10b981' },
-        data: samples.map((s) => Number(s.l4_udp_rtt_ms.toFixed(1))),
-        markLine: { silent: true, symbol: 'none', data: markLinesPlain }
+        data: samples.map((s) => (s.l4_udp_state <= 0 ? null : Number(s.l4_udp_rtt_ms.toFixed(1)))),
+        markLine: { silent: true, symbol: 'none', data: markLinesPlain },
+        markArea: plainMarkArea
       },
       {
         name: t('seriesUdpP95'),
         type: 'line',
         smooth: true,
+        connectNulls: false,
         showSymbol: false,
         lineStyle: { type: 'dotted', width: 1.6 },
         itemStyle: { color: '#d97706' },
-        data: samples.map((s) => Number(s.l4_udp_p95_ms.toFixed(1)))
+        data: samples.map((s) => (s.l4_udp_state <= 0 ? null : Number(s.l4_udp_p95_ms.toFixed(1))))
       },
       {
         name: t('seriesUdpLoss'),

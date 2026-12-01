@@ -46,7 +46,7 @@ interface PairForm {
   b_cidrs_text: string
 }
 
-const subTab = ref<'tunnels' | 'psk' | 'yaml'>('tunnels')
+const subTab = ref<'tunnels' | 'routes' | 'psk' | 'yaml'>('tunnels')
 const profiles = ref<any[]>([])
 const secretsMeta = ref<any[]>([])
 const selectedId = ref('')
@@ -125,6 +125,41 @@ const secretBySite = computed(() => {
   for (const s of secretsMeta.value) m.set(s.site_id, s)
   return m
 })
+
+function xfrmNameFromIfID(ifID: number): string {
+  const n = Math.max(1, Number(ifID) || 201) >>> 0
+  return `ivp${n.toString(16).padStart(8, '0')}`
+}
+
+const staticRoutesPreview = computed(() => {
+  const rows: Array<{ siteId: string; cidr: string; iface: string; tunnelIP: string; metric: number }> = []
+  for (const s of sites.value) {
+    const iface = xfrmNameFromIfID(s.if_id)
+    const metric = Number(s.route_priority) || 10
+    const cidrs = splitCIDRs(s.lan_cidrs_text)
+    for (const c of cidrs) {
+      rows.push({
+        siteId: s.id || '-',
+        cidr: c,
+        iface,
+        tunnelIP: (s.tunnel_local_cidr || '').trim() || '-',
+        metric
+      })
+    }
+  }
+  return rows
+})
+
+const aclRulesPreview = computed(() =>
+  pairs.value
+    .filter((pr) => pr.a && pr.b)
+    .map((pr) => ({
+      a: pr.a,
+      b: pr.b,
+      aCidrs: splitCIDRs(pr.a_cidrs_text),
+      bCidrs: splitCIDRs(pr.b_cidrs_text)
+    }))
+)
 const availableInterfaces = computed(() => {
   const list = [...(hostNet.value.interfaces || [])]
   const cur = editingSite.value?.outer_interface?.trim()
@@ -753,7 +788,7 @@ function onSecretSiteChange() {
   }
 }
 
-function switchSubTab(tab: 'tunnels' | 'psk' | 'yaml') {
+function switchSubTab(tab: 'tunnels' | 'routes' | 'psk' | 'yaml') {
   if (tab === 'yaml' && subTab.value !== 'yaml' && sites.value.length > 0) {
     yamlText.value = buildYAMLFromForm()
   }
@@ -1052,6 +1087,7 @@ onBeforeUnmount(() => {
 
     <div class="tabs-bar">
       <button class="tab-btn" :class="{ active: subTab === 'tunnels' }" @click="switchSubTab('tunnels')">{{ t('tabTunnels') }}</button>
+      <button class="tab-btn" :class="{ active: subTab === 'routes' }" @click="switchSubTab('routes')">{{ t('tabRoutesAcl') }}</button>
       <button class="tab-btn" :class="{ active: subTab === 'psk' }" @click="switchSubTab('psk')">{{ t('tabPsk') }}</button>
       <button class="tab-btn" :class="{ active: subTab === 'yaml' }" @click="switchSubTab('yaml')">{{ t('tabYamlRev') }}</button>
     </div>
@@ -1088,7 +1124,13 @@ onBeforeUnmount(() => {
             <strong>{{ form.event_id || t('unnamed') }}</strong>
             <span class="muted" style="margin-left: 8px;">{{ form.event_name }}</span>
           </div>
-          <span v-if="form.hub_public_ip" class="code-chip">{{ form.hub_public_ip }}</span>
+          <span
+            v-if="form.hub_public_ip"
+            class="code-chip"
+            style="cursor: pointer;"
+            :title="t('clickToCopy')"
+            @click="copyText(form.hub_public_ip, 'hub-ip')"
+          >{{ form.hub_public_ip }}</span>
           <span v-else class="pill pill-warn">{{ t('hubIpUnset') }}</span>
           <span class="muted">
             {{ form.hub_id }}
@@ -1131,13 +1173,26 @@ onBeforeUnmount(() => {
                 <div class="muted" style="font-size: 12px;">{{ s.display_name }} · {{ siteRoleLabel(s.role) }}</div>
               </td>
               <td>
-                <span v-if="s.public_endpoint" class="code-chip">{{ s.public_endpoint }}</span>
+                <span
+                  v-if="s.public_endpoint"
+                  class="code-chip"
+                  style="cursor: pointer;"
+                  :title="t('clickToCopy')"
+                  @click="copyText(s.public_endpoint, `peer-ip-${s.id}`)"
+                >{{ s.public_endpoint }}</span>
                 <span v-else class="muted">-</span>
                 <div v-if="s.ike_id_value" class="muted" style="font-size: 11.5px;">{{ s.ike_id_type.toUpperCase() }}: {{ s.ike_id_value }}</div>
               </td>
               <td>
                 <div class="row" style="gap: 4px;">
-                  <span v-for="c in splitCIDRs(s.lan_cidrs_text)" :key="c" class="code-chip">{{ c }}</span>
+                  <span
+                    v-for="c in splitCIDRs(s.lan_cidrs_text)"
+                    :key="c"
+                    class="code-chip"
+                    style="cursor: pointer;"
+                    :title="t('clickToCopy')"
+                    @click="copyText(c, `cidr-${s.id}-${c}`)"
+                  >{{ c }}</span>
                   <span v-if="!splitCIDRs(s.lan_cidrs_text).length" class="muted">-</span>
                 </div>
               </td>
@@ -1325,7 +1380,74 @@ onBeforeUnmount(() => {
       </div>
     </template>
 
-    <!-- SUB-TAB 2: PSK Management -->
+    <!-- SUB-TAB 2: Effective Routes & ACL Policy -->
+    <template v-else-if="subTab === 'routes'">
+      <div class="card card-flush">
+        <div class="card-header">
+          <h3>{{ t('staticRoutesTitle') }}</h3>
+        </div>
+        <table v-if="staticRoutesPreview.length" class="table">
+          <thead>
+            <tr>
+              <th>{{ t('colSite') }}</th>
+              <th>{{ t('colDstCidr') }}</th>
+              <th>{{ t('colNextHopIface') }}</th>
+              <th>{{ t('colTunnelIp') }}</th>
+              <th>{{ t('colPriority') }}</th>
+              <th>{{ t('colFallback') }}</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr v-for="(r, idx) in staticRoutesPreview" :key="`${r.siteId}-${r.cidr}-${idx}`">
+              <td><strong>{{ r.siteId }}</strong></td>
+              <td>
+                <span class="code-chip" style="cursor: pointer;" :title="t('clickToCopy')" @click="copyText(r.cidr, `rt-${idx}`)">{{ r.cidr }}</span>
+              </td>
+              <td><code>{{ r.iface }}</code></td>
+              <td><code>{{ r.tunnelIP }}</code></td>
+              <td>{{ r.metric }}</td>
+              <td class="muted">{{ t('blackholeGuardFmt') }}</td>
+            </tr>
+          </tbody>
+        </table>
+        <div v-else class="muted" style="padding: 20px;">{{ t('noTunnelsHint') }}</div>
+      </div>
+
+      <div class="card card-flush">
+        <div class="card-header">
+          <h3>{{ t('aclRulesTitle') }}</h3>
+        </div>
+        <table v-if="aclRulesPreview.length" class="table">
+          <thead>
+            <tr>
+              <th>{{ t('colSrcSide') }}</th>
+              <th>{{ t('colDstSide') }}</th>
+              <th>{{ t('colAclAction') }}</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr v-for="(r, idx) in aclRulesPreview" :key="`${r.a}-${r.b}-${idx}`">
+              <td>
+                <strong>{{ r.a }}</strong>
+                <span class="muted" style="margin-left: 6px; font-size: 12px;">
+                  {{ r.aCidrs.length ? r.aCidrs.join(', ') : t('aclAllCidrs') }}
+                </span>
+              </td>
+              <td>
+                <strong>{{ r.b }}</strong>
+                <span class="muted" style="margin-left: 6px; font-size: 12px;">
+                  {{ r.bCidrs.length ? r.bCidrs.join(', ') : t('aclAllCidrs') }}
+                </span>
+              </td>
+              <td><span class="pill pill-ok">{{ t('aclAccept') }}</span></td>
+            </tr>
+          </tbody>
+        </table>
+        <div class="muted" style="padding: 16px 20px; font-size: 12.5px;">{{ t('aclDefaultIsolateNote') }}</div>
+      </div>
+    </template>
+
+    <!-- SUB-TAB 3: PSK Management -->
     <template v-else-if="subTab === 'psk'">
       <div class="grid-2">
         <div class="card">

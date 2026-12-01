@@ -16,7 +16,7 @@ import {
   Sun
 } from 'lucide-vue-next'
 import { api } from './api'
-import { lang, t, toggleLang } from './i18n'
+import { failoverModeLabel, lang, t, toggleLang } from './i18n'
 import { theme, toggleTheme } from './theme'
 import ToastHost from './components/ToastHost.vue'
 import DashboardView from './views/DashboardView.vue'
@@ -35,6 +35,7 @@ const diagSite = ref('')
 const diagFocusTs = ref<number | null>(null)
 const eventSite = ref('')
 const exportSite = ref('')
+const hubFailover = ref<any>(null)
 
 const username = ref('admin')
 const password = ref('')
@@ -84,12 +85,23 @@ const activeLabel = computed(() => {
   return ''
 })
 
+async function loadHubMeta() {
+  try {
+    const res = await api('/api/v1/failover')
+    hubFailover.value = res.state || null
+  } catch {
+    hubFailover.value = null
+  }
+}
+
 async function checkAuth() {
   checking.value = true
   try {
     user.value = await api('/api/v1/auth/me')
+    await loadHubMeta()
   } catch {
     user.value = null
+    hubFailover.value = null
   } finally {
     checking.value = false
   }
@@ -108,6 +120,7 @@ async function login() {
     })
     password.value = ''
     totpCode.value = ''
+    await loadHubMeta()
   } catch (e: any) {
     loginErr.value = e.message
   }
@@ -116,6 +129,7 @@ async function login() {
 async function logout() {
   await api('/api/v1/auth/logout', { method: 'POST' }).catch(() => {})
   user.value = null
+  hubFailover.value = null
 }
 
 function selectTab(id: string) {
@@ -219,6 +233,16 @@ onMounted(checkAuth)
       <header class="topbar">
         <div class="row">
           <strong style="font-size: 14.5px; font-weight: 600;">{{ activeLabel }}</strong>
+          <button
+            v-if="hubFailover"
+            type="button"
+            class="pill"
+            :class="hubFailover.mode === 'BACKUP_LOCKED' ? 'pill-warn' : 'pill-ok'"
+            style="border: none; cursor: pointer;"
+            @click="selectTab('failover')"
+          >
+            {{ hubFailover.hub_role === 'backup' ? t('gatewayBackup') : t('gatewayPrimary') }} · {{ failoverModeLabel(hubFailover.mode) }}
+          </button>
           <span v-if="user.demo_mode" class="pill pill-warn">{{ t('demoEnv') }}</span>
         </div>
         <div class="row" style="gap: 8px;">
@@ -248,7 +272,7 @@ onMounted(checkAuth)
         />
         <EventsView v-else-if="activeTab === 'events'" :initial-site="eventSite" @navigate="navigate" />
         <PeerExportView v-else-if="activeTab === 'export'" :initial-site="exportSite" />
-        <FailoverView v-else-if="activeTab === 'failover'" />
+        <FailoverView v-else-if="activeTab === 'failover'" @updated="loadHubMeta" />
         <AlertsView v-else-if="activeTab === 'alerts'" />
         <SecurityAuditView v-else-if="activeTab === 'security'" />
       </main>

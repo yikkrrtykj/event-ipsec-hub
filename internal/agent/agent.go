@@ -4,6 +4,8 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"math"
+	"net/netip"
 	"os/exec"
 	"path/filepath"
 	"regexp"
@@ -250,6 +252,13 @@ func (d *Daemon) HandleRPC(ctx context.Context, method string, raw json.RawMessa
 		}
 		return d.tunnelDiagnostics(ctx, strings.TrimSpace(p.Site)), nil
 
+	case rpc.MethodProbePing:
+		var p rpc.ProbePingParams
+		if err := json.Unmarshal(raw, &p); err != nil {
+			return nil, secureio.Stop("Invalid ping probe RPC parameters.")
+		}
+		return d.probePing(ctx, p)
+
 	case rpc.MethodWriteSecret:
 		var p rpc.WriteSecretParams
 		if err := json.Unmarshal(raw, &p); err != nil {
@@ -452,7 +461,10 @@ func extractPrimaryProbes(active *live.ActiveRecord) map[string]activeProbeSpec 
 		if !ok {
 			continue
 		}
-		path := fmt.Sprint(pm["path"])
+		path := ""
+		if v, ok := pm["path"]; ok && v != nil {
+			path = fmt.Sprint(v)
+		}
 		if path != "" && path != "primary" {
 			continue
 		}
@@ -710,6 +722,72 @@ func (d *Daemon) tunnelDiagnostics(ctx context.Context, siteID string) map[strin
 		}
 	}
 	return res
+}
+
+func (d *Daemon) probePing(ctx context.Context, p rpc.ProbePingParams) (map[string]any, error) {
+	addr, err := netip.ParseAddr(strings.TrimSpace(p.Target))
+	if err != nil || !addr.Is4() {
+		return nil, secureio.Stop("Target must be a valid IPv4 address.")
+	}
+	count := p.Count
+	if count < 1 || count > 5 {
+		count = 3
+	}
+	site := strings.TrimSpace(p.Site)
+	var sourceIP, xfrmIface string
+	if active, aerr := transaction.ReadActiveRecord(); aerr == nil && active != nil {
+		if m, _, merr := live.ManifestFromActive(active); merr == nil && m != nil {
+			for _, l := range m.Links {
+				if l.SiteID == site {
+					sourceIP = l.TunnelLocalIP()
+					xfrmIface = l.Name()
+					break
+				}
+			}
+		}
+	}
+	nowMs := time.Now().UnixMilli()
+	if runtime.GOOS != "linux" {
+		return map[string]any{
+			"status":         "SKIP",
+			"site_id":        site,
+			"target":         addr.String(),
+			"source_ip":      sourceIP,
+			"xfrm_interface": xfrmIface,
+			"count":          count,
+			"loss_pct":       100.0,
+			"avg_rtt_ms":     0.0,
+			"raw_output":     "ICMP ping requires Linux host.",
+			"captured_at_ms": nowMs,
+		}, nil
+	}
+
+	args := []string{"-n", "-c", strconv.Itoa(count), "-W", "1", "-i", "0.2"}
+	if sourceIP != "" {
+		args = append(args, "-I", sourceIP)
+	}
+	args = append(args, addr.String())
+
+	cctx, cancel := context.WithTimeout(ctx, time.Duration(count+3)*time.Second)
+	defer cancel()
+	out, _ := exec.CommandContext(cctx, "ping", args...).CombinedOutput()
+	rttMs, loss, ok := telemetry.ParsePingOutput(string(out))
+	status := "FAIL"
+	if ok && loss < 1.0 {
+		status = "PASS"
+	}
+	return map[string]any{
+		"status":         status,
+		"site_id":        site,
+		"target":         addr.String(),
+		"source_ip":      sourceIP,
+		"xfrm_interface": xfrmIface,
+		"count":          count,
+		"loss_pct":       math.Round(loss*1000) / 10,
+		"avg_rtt_ms":     math.Round(rttMs*100) / 100,
+		"raw_output":     sanitizeDiagOutput(string(out)),
+		"captured_at_ms": nowMs,
+	}, nil
 }
 
 // recordCollectResult persists the last telemetry collection outcome so the Web console can

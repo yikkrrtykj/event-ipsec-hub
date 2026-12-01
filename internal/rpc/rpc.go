@@ -34,10 +34,11 @@ const (
 	MethodCheckHost       = "hub.check"
 	MethodApplyProfile    = "hub.apply"
 	MethodRollback        = "hub.rollback"
-	MethodReconnect        = "hub.reconnect"
-	MethodRekey            = "hub.rekey"
+	MethodReconnect         = "hub.reconnect"
+	MethodRekey             = "hub.rekey"
 	MethodTunnelDiagnostics = "hub.tunnel_diagnostics"
-	MethodWriteSecret      = "secret.write"
+	MethodProbePing         = "hub.probe_ping"
+	MethodWriteSecret       = "secret.write"
 	MethodReadSecretAudit = "secret.read_for_export"
 	MethodFailoverGate     = "failover.gate"
 	MethodSyncAllowlist    = "firewall.sync_web_allowlist"
@@ -72,6 +73,12 @@ type RekeyParams struct {
 
 type TunnelDiagnosticsParams struct {
 	Site string `json:"site"`
+}
+
+type ProbePingParams struct {
+	Site   string `json:"site"`
+	Target string `json:"target"`
+	Count  int    `json:"count"`
 }
 
 type WriteSecretParams struct {

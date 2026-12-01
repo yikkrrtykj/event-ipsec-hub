@@ -1,8 +1,8 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
-import { Copy, RefreshCw, RotateCw, Terminal, X } from 'lucide-vue-next'
+import { Activity, Copy, RefreshCw, RotateCw, Terminal, X } from 'lucide-vue-next'
 import { api, fmtDateTime, type DiagnosisResult, type MetricSample, type TimelineEvent } from '../api'
-import { causeLabel, causeSummary, failoverModeLabel, sourceLabel, t } from '../i18n'
+import { causeLabel, causeSummary, eventCategoryLabel, failoverModeLabel, sourceLabel, t } from '../i18n'
 import { copyToClipboard, toast } from '../toast'
 import StatusDot from '../components/StatusDot.vue'
 
@@ -17,6 +17,12 @@ const diagLoading = ref(false)
 const diagData = ref<any>(null)
 const diagErr = ref('')
 const copiedDiag = ref(false)
+const pingSiteId = ref('')
+const pingTarget = ref('')
+const pingCount = ref(3)
+const pingBusy = ref(false)
+const pingResult = ref<any>(null)
+const pingErr = ref('')
 let timer: number | null = null
 
 const siteRows = computed(() => (overview.value?.sites || []) as Array<{ sample: MetricSample; diagnosis: DiagnosisResult; meta?: any }>)
@@ -147,8 +153,74 @@ async function copyDiagLogs() {
   }
 }
 
+async function copyChip(text: string) {
+  if (!text) return
+  if (await copyToClipboard(text)) {
+    toast.success(`${t('btnCopied')}: ${text}`)
+  }
+}
+
+let pingBackdropDown = false
+
+function defaultPingTarget(row: { meta?: any }): string {
+  if (row.meta?.probe_target) return row.meta.probe_target
+  const cidrs: string[] = row.meta?.lan_cidrs || []
+  if (cidrs.length) {
+    const [ip, mask] = cidrs[0].split('/')
+    if (ip && mask === '32') return ip
+    if (ip) {
+      const parts = ip.split('.')
+      if (parts.length === 4) return `${parts[0]}.${parts[1]}.${parts[2]}.${Math.max(1, Number(parts[3]) + 1)}`
+    }
+  }
+  return ''
+}
+
+function openPingModal(row: { sample: MetricSample; meta?: any }) {
+  pingSiteId.value = row.sample.site_id
+  pingTarget.value = defaultPingTarget(row)
+  pingCount.value = 3
+  pingResult.value = null
+  pingErr.value = ''
+}
+
+function closePingModal() {
+  pingBackdropDown = false
+  pingSiteId.value = ''
+  pingResult.value = null
+  pingErr.value = ''
+}
+
+function onPingBackdropMouseDown() {
+  pingBackdropDown = true
+}
+
+function onPingBackdropClick() {
+  if (pingBackdropDown) closePingModal()
+  pingBackdropDown = false
+}
+
+async function runPingTest() {
+  if (!pingSiteId.value || !pingTarget.value.trim()) return
+  pingBusy.value = true
+  pingErr.value = ''
+  try {
+    pingResult.value = await api(`/api/v1/tunnels/${encodeURIComponent(pingSiteId.value)}/ping`, {
+      method: 'POST',
+      body: JSON.stringify({ target: pingTarget.value.trim(), count: pingCount.value })
+    })
+  } catch (e: any) {
+    pingErr.value = e.message
+  } finally {
+    pingBusy.value = false
+  }
+}
+
 function onKeyDown(ev: KeyboardEvent) {
-  if (ev.key === 'Escape' && diagSiteId.value) closeDiagnostics()
+  if (ev.key === 'Escape') {
+    if (pingSiteId.value) closePingModal()
+    else if (diagSiteId.value) closeDiagnostics()
+  }
 }
 
 onMounted(() => {
@@ -275,8 +347,21 @@ onBeforeUnmount(() => {
               </td>
               <td>
                 <div class="row" style="gap: 6px;">
-                  <span v-if="row.meta?.peer_public_ip" class="code-chip">{{ row.meta.peer_public_ip }}</span>
-                  <span v-for="cidr in (row.meta?.lan_cidrs || [])" :key="cidr" class="code-chip">{{ cidr }}</span>
+                  <span
+                    v-if="row.meta?.peer_public_ip"
+                    class="code-chip"
+                    style="cursor: pointer;"
+                    :title="t('clickToCopy')"
+                    @click="copyChip(row.meta.peer_public_ip)"
+                  >{{ row.meta.peer_public_ip }}</span>
+                  <span
+                    v-for="cidr in (row.meta?.lan_cidrs || [])"
+                    :key="cidr"
+                    class="code-chip"
+                    style="cursor: pointer;"
+                    :title="t('clickToCopy')"
+                    @click="copyChip(cidr)"
+                  >{{ cidr }}</span>
                 </div>
               </td>
               <td>
@@ -318,10 +403,13 @@ onBeforeUnmount(() => {
                   :state="row.sample.l4_udp_state === 1 ? 'ok' : row.sample.l4_udp_state === 0 ? 'critical' : 'unknown'"
                   :label="row.sample.l4_udp_state === 1 ? `${row.sample.l4_udp_rtt_ms.toFixed(1)} ms` : row.sample.l4_udp_state === 0 ? t('stateUnreachable') : t('stateUnchecked')"
                 />
-                <div v-if="row.meta?.probe_target" class="muted" style="font-size: 11px;"><code>{{ row.meta.probe_target }}</code></div>
+                <div v-if="row.meta?.probe_target" class="muted" style="font-size: 11px;">
+                  <code style="cursor: pointer;" :title="t('clickToCopy')" @click="copyChip(row.meta.probe_target)">{{ row.meta.probe_target }}</code>
+                </div>
               </td>
               <td>
                 <div class="row" style="gap: 2px;">
+                  <button class="btn btn-ghost" @click="openPingModal(row)">{{ t('btnPingTest') }}</button>
                   <button class="btn btn-ghost" @click="openDiagnostics(row.sample.site_id)">{{ t('btnDiagLogs') }}</button>
                   <button class="btn btn-ghost" @click="emit('navigate', 'diagnostics', row.sample.site_id)">{{ t('viewMonitor') }}</button>
                   <button class="btn btn-ghost" :disabled="busySite === row.sample.site_id" @click="reconnectTunnel(row.sample.site_id)">{{ t('btnReconnect') }}</button>
@@ -352,7 +440,7 @@ onBeforeUnmount(() => {
           <tbody>
             <tr v-for="ev in (overview.recent_events as TimelineEvent[]).slice().reverse().slice(0, 5)" :key="ev.id || ev.ts_ms">
               <td class="muted">{{ fmtDateTime(ev.ts_ms) }}</td>
-              <td><span class="code-chip">{{ ev.category }}</span></td>
+              <td><span class="code-chip" :title="ev.category">{{ eventCategoryLabel(ev.category) }}</span></td>
               <td>
                 <button
                   v-if="ev.site_id"
@@ -434,6 +522,59 @@ onBeforeUnmount(() => {
             <div class="field" style="margin-bottom: 0;">
               <label>{{ t('strongswanLogTitle') }}</label>
               <div class="code-block" style="max-height: 340px;">{{ diagData.strongswan_logs || '-' }}</div>
+            </div>
+          </template>
+        </div>
+      </div>
+    </div>
+
+    <!-- Slide-Over Drawer: Online Inner Connectivity Ping Test -->
+    <div v-if="pingSiteId" class="drawer-backdrop" @mousedown.self="onPingBackdropMouseDown" @click.self="onPingBackdropClick">
+      <div class="drawer-panel" style="width: min(560px, 95vw);" @mousedown="pingBackdropDown = false">
+        <div class="drawer-header">
+          <div class="row" style="gap: 8px;">
+            <Activity :size="16" />
+            <h3>{{ t('pingDrawerTitle') }} · {{ pingSiteId }}</h3>
+          </div>
+          <button class="btn btn-secondary btn-icon" @click="closePingModal"><X :size="15" /></button>
+        </div>
+        <div class="drawer-body">
+          <div v-if="pingErr" class="alert-banner alert-critical">{{ pingErr }}</div>
+          <div class="grid-2">
+            <div class="field">
+              <label>{{ t('pingTargetLabel') }}</label>
+              <input v-model="pingTarget" class="input" :placeholder="t('pingTargetPh')" @keyup.enter="runPingTest" />
+            </div>
+            <div class="field">
+              <label>{{ t('pingCountLabel') }}</label>
+              <select v-model.number="pingCount" class="select">
+                <option :value="3">{{ t('pingPacketsFmt', { n: 3 }) }}</option>
+                <option :value="5">{{ t('pingPacketsFmt', { n: 5 }) }}</option>
+              </select>
+            </div>
+          </div>
+          <div class="row" style="margin-bottom: 14px;">
+            <button class="btn" :disabled="pingBusy || !pingTarget.trim()" @click="runPingTest">
+              {{ pingBusy ? t('pingRunning') : t('btnRunPing') }}
+            </button>
+          </div>
+          <template v-if="pingResult">
+            <div class="sub-card" style="margin-bottom: 12px;">
+              <div class="row" style="gap: 14px; flex-wrap: wrap;">
+                <StatusDot
+                  :state="pingResult.status === 'PASS' ? 'ok' : pingResult.status === 'FAIL' ? 'critical' : 'unknown'"
+                  :label="pingResult.status === 'PASS' ? t('pingPass') : pingResult.status === 'FAIL' ? t('pingFail') : t('stateUnchecked')"
+                />
+                <span>{{ t('pingAvgRtt') }}：<strong>{{ Number(pingResult.avg_rtt_ms || 0).toFixed(1) }} ms</strong></span>
+                <span>{{ t('pingLossRate') }}：<strong>{{ Number(pingResult.loss_pct || 0).toFixed(0) }}%</strong></span>
+                <span v-if="pingResult.source_ip || pingResult.xfrm_interface" class="muted" style="font-size: 12px;">
+                  {{ t('pingSrcIface') }}：<code>{{ [pingResult.source_ip, pingResult.xfrm_interface].filter(Boolean).join(' / ') }}</code>
+                </span>
+              </div>
+            </div>
+            <div class="field" style="margin-bottom: 0;">
+              <label>{{ t('pingRawOutput') }}</label>
+              <div class="code-block" style="max-height: 240px;">{{ pingResult.raw_output || '-' }}</div>
             </div>
           </template>
         </div>

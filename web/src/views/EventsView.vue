@@ -2,7 +2,7 @@
 import { computed, onMounted, ref, watch } from 'vue'
 import { Download, RotateCcw, Search, Activity } from 'lucide-vue-next'
 import { api, downloadTextFile, fmtDateTime, type TimelineEvent } from '../api'
-import { sourceLabel, t } from '../i18n'
+import { eventCategoryLabel, sourceLabel, t } from '../i18n'
 import StatusDot from '../components/StatusDot.vue'
 import { toast } from '../toast'
 
@@ -23,7 +23,7 @@ const layer = ref('')
 const keyword = ref('')
 const startTime = ref('')
 const endTime = ref('')
-const activePreset = ref<'1h' | '6h' | '24h' | '7d' | 'all' | 'custom'>('24h')
+const activePreset = ref<'1h' | '6h' | '24h' | '7d' | 'all' | 'custom'>('1h')
 
 const totalPages = computed(() => Math.max(1, Math.ceil(total.value / pageSize.value)))
 
@@ -97,7 +97,7 @@ function resetFilters() {
   severity.value = ''
   layer.value = ''
   keyword.value = ''
-  applyPreset('24h')
+  applyPreset('1h')
 }
 
 function layerText(l: string): string {
@@ -107,7 +107,8 @@ function layerText(l: string): string {
     L3_XFRM: t('layerL3'),
     L4_UDP: t('layerL4'),
     FAILOVER: t('layerFailover'),
-    OPS: t('layerOps')
+    OPS: t('layerOps'),
+    ALERT: t('layerAlert')
   }
   return m[l] || l || '-'
 }
@@ -139,7 +140,7 @@ watch(() => props.initialSite, (v) => {
 
 onMounted(async () => {
   await loadSites()
-  applyPreset('24h')
+  applyPreset('1h')
 })
 </script>
 
@@ -193,6 +194,7 @@ onMounted(async () => {
           <option value="L4_UDP">{{ t('layerL4') }}</option>
           <option value="FAILOVER">{{ t('layerFailover') }}</option>
           <option value="OPS">{{ t('layerOps') }}</option>
+          <option value="ALERT">{{ t('layerAlert') }}</option>
         </select>
 
         <input
@@ -249,7 +251,7 @@ onMounted(async () => {
               </a>
               <span v-else class="muted">-</span>
             </td>
-            <td><span class="code-chip">{{ ev.category }}</span></td>
+            <td><span class="code-chip" :title="ev.category">{{ eventCategoryLabel(ev.category) }}</span></td>
             <td>{{ sourceLabel(ev.source) }}</td>
             <td>{{ ev.title }}</td>
             <td>

@@ -168,6 +168,7 @@ const dict: Record<Lang, Record<string, string>> = {
     layerL4: 'L4 内网探针',
     layerFailover: '主备切换',
     layerOps: '配置操作',
+    layerAlert: '告警通知',
     colLayer: '层级',
     keywordPh: '搜索事件类型、说明或诊断码...',
     btnSearch: '查询',
@@ -190,15 +191,48 @@ const dict: Record<Lang, Record<string, string>> = {
     seriesRxBw: '入带宽 (Mbps)',
     seriesTxBw: '出带宽 (Mbps)',
     seriesDropErr: 'XFRM 错误 / 策略拦截',
-    seriesUdpRtt: 'UDP 延迟 (ms)',
-    seriesUdpP95: 'UDP P95 (ms)',
-    seriesUdpLoss: 'UDP 丢包 (%)',
+    seriesUdpRtt: '内网延迟 (ms)',
+    seriesUdpP95: '内网峰值 P95 (ms)',
+    seriesUdpLoss: '内网丢包 (%)',
     stOnline: '在线',
     stOffline: '断开',
     stUnknown: '未知',
     hoverOuter: '外层',
     hoverBw: '带宽',
     hoverProbe: '探针',
+    outageAreaLabel: '中断',
+    diagBackupLockedBanner: '当前处于「备路锁定」状态，本端 XFRM 隧道口已关闭，监控采集已暂停。请前往主备切换页回切主路后恢复。',
+    openFailoverBtn: '前往主备切换',
+    btnPingTest: '连通性测试',
+    pingDrawerTitle: '在线内网连通性测试',
+    pingTargetLabel: '目标内网 IP（对端隧道口或内网主机）',
+    pingTargetPh: '如 169.254.201.2 或 192.168.10.2',
+    pingCountLabel: '探测包数',
+    pingPacketsFmt: '{n} 个探测包',
+    btnRunPing: '开始测试',
+    pingRunning: '探测中...',
+    pingPass: '可达',
+    pingFail: '不可达',
+    pingAvgRtt: '平均延迟',
+    pingLossRate: '丢包率',
+    pingSrcIface: '本端源 IP / 隧道口',
+    pingRawOutput: '原始测试输出',
+    clickToCopy: '点击复制',
+    tabRoutesAcl: '生效路由与策略',
+    staticRoutesTitle: '静态路由与黑洞防泄漏表',
+    colDstCidr: '目的网段',
+    colNextHopIface: '下一跳隧道口',
+    colTunnelIp: '本端隧道探测 IP',
+    colPriority: '路由优先级',
+    colFallback: '防泄漏保护',
+    blackholeGuardFmt: '黑洞路由 (Metric 32760)',
+    aclRulesTitle: '站点互通转发策略 (nftables FORWARD)',
+    colSrcSide: '源站点 / 网段',
+    colDstSide: '目标站点 / 网段',
+    colAclAction: '动作',
+    aclAccept: '放行 (ACCEPT)',
+    aclAllCidrs: '全部站点网段',
+    aclDefaultIsolateNote: '单站点或未列出的站点之间默认隔离丢弃；仅放行上表明确配对的网段互访。',
 
     // SitesConfigView
     tabVisual: '可视化配置',
@@ -409,6 +443,19 @@ const dict: Record<Lang, Record<string, string>> = {
     msgFailbackDone: '已回切至主路。',
     msgRoleBackup: '本端角色已设为备网关。',
     msgRolePrimary: '本端角色已设为主网关。',
+    alreadyBackupLocked: '已在备路锁定中',
+    alreadyPrimaryActive: '已在主路运行中',
+    switchReasonLabel: '切换原因备注',
+    confirmSwitchTitle: '确认切换至备路并锁定？',
+    confirmSwitchGateWarn: '当前已勾选「同步关闭本端 XFRM 通道」。若这是单机测试网关且暂无另一台备用 VPS，关闭通道口会立即中断所有隧道流量，需手动点「确认回切主路」才恢复。',
+    confirmSwitchSoftWarn: '确认后将本机主备状态锁定为「备路锁定」，锁定期间不会自动回切主路，需等待 180 秒或勾选强制回切才能恢复。',
+    btnConfirmSwitch: '确认锁定备路',
+    btnCancel: '取消',
+    haGuideToggleShow: '查看双机热备 + 山石防火墙配置说明',
+    haGuideToggleHide: '收起双机热备配置说明',
+    haGuideText1: '1. 两台服务器如何配置：主 VPS（A）与备 VPS（B）各自独立安装一套 ipsecvpn，使用各自公网 IP 与互不重叠的 /30 隧道口地址（例如主机配 169.254.201.0/30，备机配 169.254.202.0/30），对端网段与互通策略保持一致。',
+    haGuideText2: '2. 对端山石防火墙热备：在山石侧同时建两条隧道与两条静态路由——tunnel1 连主机 A（路由优先级 10，绑定探测主口 .1），tunnel2 连备机 B（优先级 20）。平时双隧道同时连通，流量优先走主线。',
+    haGuideText3: '3. 角色标签与切换操作：右上角「设为主网关 / 设为备网关」是本台机器的身份标记。主线异常时在主机点「切换至备路」并拉 down 本端 XFRM 口，可强制让山石切流向备机，并锁定防止来回闪断震荡。',
 
     // AlertsView
     feishuTitle: '飞书通知',
@@ -601,6 +648,7 @@ const dict: Record<Lang, Record<string, string>> = {
     layerL4: 'L4 LAN Probe',
     layerFailover: 'Failover',
     layerOps: 'Config Ops',
+    layerAlert: 'Alert',
     colLayer: 'Layer',
     keywordPh: 'Search category, message, or code...',
     btnSearch: 'Search',
@@ -623,15 +671,48 @@ const dict: Record<Lang, Record<string, string>> = {
     seriesRxBw: 'Rx (Mbps)',
     seriesTxBw: 'Tx (Mbps)',
     seriesDropErr: 'XFRM Errors / ACL Drops',
-    seriesUdpRtt: 'UDP RTT (ms)',
-    seriesUdpP95: 'UDP P95 (ms)',
-    seriesUdpLoss: 'UDP Loss (%)',
+    seriesUdpRtt: 'LAN RTT (ms)',
+    seriesUdpP95: 'LAN P95 (ms)',
+    seriesUdpLoss: 'LAN Loss (%)',
     stOnline: 'Up',
     stOffline: 'Down',
     stUnknown: 'Unknown',
     hoverOuter: 'WAN',
     hoverBw: 'Rate',
     hoverProbe: 'Probe',
+    outageAreaLabel: 'Outage',
+    diagBackupLockedBanner: 'Failover is in Backup Locked mode with local XFRM interfaces down; telemetry sampling is paused until failback.',
+    openFailoverBtn: 'Open Failover',
+    btnPingTest: 'Ping Test',
+    pingDrawerTitle: 'Inner Tunnel Connectivity Test',
+    pingTargetLabel: 'Target IPv4 (Peer tunnel IP or LAN host)',
+    pingTargetPh: 'e.g. 169.254.201.2 or 192.168.10.2',
+    pingCountLabel: 'Packets',
+    pingPacketsFmt: '{n} packets',
+    btnRunPing: 'Run Ping',
+    pingRunning: 'Pinging...',
+    pingPass: 'Reachable',
+    pingFail: 'Unreachable',
+    pingAvgRtt: 'Avg RTT',
+    pingLossRate: 'Packet Loss',
+    pingSrcIface: 'Source IP / XFRM',
+    pingRawOutput: 'Raw Ping Output',
+    clickToCopy: 'Click to copy',
+    tabRoutesAcl: 'Routes & ACL Policy',
+    staticRoutesTitle: 'Static Routes & Blackhole Guards',
+    colDstCidr: 'Destination CIDR',
+    colNextHopIface: 'Next-Hop Interface',
+    colTunnelIp: 'Local Tunnel IP',
+    colPriority: 'Metric',
+    colFallback: 'Leak Guard',
+    blackholeGuardFmt: 'Blackhole (Metric 32760)',
+    aclRulesTitle: 'Site-to-Site ACL Policy (nftables FORWARD)',
+    colSrcSide: 'Source Site / CIDRs',
+    colDstSide: 'Target Site / CIDRs',
+    colAclAction: 'Action',
+    aclAccept: 'ACCEPT',
+    aclAllCidrs: 'All site CIDRs',
+    aclDefaultIsolateNote: 'In single-site mode or for unlisted pairs, inter-site forwarding is dropped by default; only paired rules above are allowed.',
 
     // SitesConfigView
     tabVisual: 'Visual Form',
@@ -842,6 +923,19 @@ const dict: Record<Lang, Record<string, string>> = {
     msgFailbackDone: 'Failed back to primary.',
     msgRoleBackup: 'Gateway role set to Backup.',
     msgRolePrimary: 'Gateway role set to Primary.',
+    alreadyBackupLocked: 'Already Locked',
+    alreadyPrimaryActive: 'Already Primary',
+    switchReasonLabel: 'Switch Reason Note',
+    confirmSwitchTitle: 'Confirm Switch to Backup?',
+    confirmSwitchGateWarn: 'Sync XFRM shutdown is checked. On a standalone gateway without a secondary VPS online, this immediately drops tunnel traffic until manual failback.',
+    confirmSwitchSoftWarn: 'Locks failover state to Backup Locked; automatic failback remains disabled until 180s primary stability and manual confirmation.',
+    btnConfirmSwitch: 'Confirm Lock',
+    btnCancel: 'Cancel',
+    haGuideToggleShow: 'Show Dual-Hub HA & Hillstone Setup Guide',
+    haGuideToggleHide: 'Hide Dual-Hub HA Setup Guide',
+    haGuideText1: '1. Dual-Hub Setup: Deploy ipsecvpn on Primary VPS A and Backup VPS B independently with their own public IPs and separate /30 tunnel subnets (e.g. .201.0/30 vs .202.0/30), keeping peer CIDRs and policies aligned.',
+    haGuideText2: '2. Peer Firewall Hot Standby: Create two tunnels and two static routes on Hillstone—tunnel1 to Primary A (Metric 10, NQA track .1) and tunnel2 to Backup B (Metric 20). Both tunnels remain UP simultaneously.',
+    haGuideText3: '3. Role Tag & Shutdown Gate: Primary/Backup Gateway labels which host you are viewing. Locking backup on A brings its XFRM interface down so peer routing shifts cleanly to B without flapping.',
 
     // AlertsView
     feishuTitle: 'Feishu Webhook',
@@ -990,6 +1084,49 @@ export function sourceLabel(src: string): string {
     web_console: 'Console'
   }
   return (lang.value === 'en' ? en[src] : zh[src]) || src || '-'
+}
+
+export function eventCategoryLabel(cat: string): string {
+  const isEn = lang.value === 'en'
+  const zh: Record<string, string> = {
+    IKE_UP: 'IKE 上线',
+    IKE_DOWN: 'IKE 断开',
+    CHILD_UP: 'IPsec 上线',
+    CHILD_DOWN: 'IPsec 断开',
+    IKE_REKEY: 'IKE 重协商',
+    CHILD_REKEY: 'IPsec 重协商',
+    CONFIG_APPLY: '下发配置',
+    TUNNEL_RECONNECT: '手动重连',
+    TUNNEL_REKEY: '手动重协商',
+    ACL_DROP: '策略拦截',
+    FAILOVER_GATE_LOCKED: '切备关闭通道',
+    FAILOVER_GATE_UNLOCKED: '回切开启通道'
+  }
+  const en: Record<string, string> = {
+    IKE_UP: 'IKE Up',
+    IKE_DOWN: 'IKE Down',
+    CHILD_UP: 'IPsec Up',
+    CHILD_DOWN: 'IPsec Down',
+    IKE_REKEY: 'IKE Rekey',
+    CHILD_REKEY: 'IPsec Rekey',
+    CONFIG_APPLY: 'Config Applied',
+    TUNNEL_RECONNECT: 'Manual Reconnect',
+    TUNNEL_REKEY: 'Manual Rekey',
+    ACL_DROP: 'ACL Drop',
+    FAILOVER_GATE_LOCKED: 'Gate Locked',
+    FAILOVER_GATE_UNLOCKED: 'Gate Unlocked'
+  }
+  const map = isEn ? en : zh
+  if (map[cat]) return map[cat]
+  if (cat.startsWith('FIRING_')) {
+    const rule = cat.slice('FIRING_'.length)
+    return `${isEn ? 'Alert' : '告警'} · ${alertRuleNameLabel(rule)}`
+  }
+  if (cat.startsWith('RECOVERED_')) {
+    const rule = cat.slice('RECOVERED_'.length)
+    return `${isEn ? 'Recovered' : '恢复'} · ${alertRuleNameLabel(rule)}`
+  }
+  return cat
 }
 
 export function alertRuleNameLabel(name: string): string {

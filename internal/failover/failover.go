@@ -341,6 +341,14 @@ func (c *Controller) ManualSwitchToBackup(operator string, backupHealthy bool, r
 	if reason == "" {
 		reason = "manual_switch"
 	}
+	if c.State.Mode == "BACKUP_LOCKED" {
+		return map[string]any{
+			"status": "PASS",
+			"action": "NOOP_ALREADY_BACKUP",
+			"detail": "Backup path is already locked.",
+			"state":  c.State,
+		}, nil
+	}
 	if !backupHealthy {
 		return map[string]any{
 			"status": "STOP",
@@ -419,6 +427,14 @@ func (c *Controller) SetHubRole(role, operator string, now float64) (map[string]
 			"status": "STOP",
 			"action": "INVALID_HUB_ROLE",
 			"detail": "Hub role must be primary or backup.",
+			"state":  c.State,
+		}, nil
+	}
+	if c.State.HubRole == role {
+		return map[string]any{
+			"status": "PASS",
+			"action": "NOOP_HUB_ROLE_UNCHANGED",
+			"detail": "Hub role is already " + role + ".",
 			"state":  c.State,
 		}, nil
 	}

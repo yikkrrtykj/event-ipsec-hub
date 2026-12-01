@@ -5,10 +5,15 @@ import { failoverModeLabel, t } from '../i18n'
 import { toast } from '../toast'
 import StatusDot from '../components/StatusDot.vue'
 
+const emit = defineEmits<{ (e: 'updated'): void }>()
+
 const state = ref<any>(null)
 const reason = ref('manual_switch')
 const applyGate = ref(true)
 const force = ref(false)
+const busy = ref(false)
+const confirmSwitchOpen = ref(false)
+const showHaGuide = ref(false)
 const errMsg = ref('')
 
 async function load() {
@@ -21,7 +26,14 @@ async function load() {
   }
 }
 
+function requestSwitchBackup() {
+  if (busy.value || state.value?.mode === 'BACKUP_LOCKED') return
+  confirmSwitchOpen.value = true
+}
+
 async function switchBackup() {
+  confirmSwitchOpen.value = false
+  busy.value = true
   errMsg.value = ''
   try {
     const res = await api('/api/v1/failover/switch-backup', {
@@ -30,13 +42,18 @@ async function switchBackup() {
     })
     state.value = res.state
     toast.success(t('msgSwitchedBackup'))
+    emit('updated')
   } catch (e: any) {
     errMsg.value = e.message
     toast.error(e.message)
+  } finally {
+    busy.value = false
   }
 }
 
 async function failback() {
+  if (busy.value || state.value?.mode === 'PRIMARY_ACTIVE') return
+  busy.value = true
   errMsg.value = ''
   try {
     const res = await api('/api/v1/failover/failback', {
@@ -44,14 +61,22 @@ async function failback() {
       body: JSON.stringify({ force: force.value, apply_gate: applyGate.value })
     })
     state.value = res.state
+    force.value = false
     toast.success(t('msgFailbackDone'))
+    emit('updated')
   } catch (e: any) {
     errMsg.value = e.message
     toast.error(e.message)
+  } finally {
+    busy.value = false
   }
 }
 
 async function setRole(role: string) {
+  if (busy.value) return
+  const current = state.value?.hub_role === 'backup' ? 'backup' : 'primary'
+  if (current === role) return
+  busy.value = true
   errMsg.value = ''
   try {
     const res = await api('/api/v1/failover/set-role', {
@@ -60,9 +85,12 @@ async function setRole(role: string) {
     })
     state.value = res.state
     toast.success(role === 'backup' ? t('msgRoleBackup') : t('msgRolePrimary'))
+    emit('updated')
   } catch (e: any) {
     errMsg.value = e.message
     toast.error(e.message)
+  } finally {
+    busy.value = false
   }
 }
 
@@ -109,29 +137,78 @@ onMounted(load)
           {{ state.hub_role === 'backup' ? t('gatewayBackup') : t('gatewayPrimary') }}
         </div>
         <div class="row" style="margin-top: 6px; gap: 6px;">
-          <button class="btn btn-secondary btn-sm" @click="setRole('primary')">{{ t('setPrimaryBtn') }}</button>
-          <button class="btn btn-secondary btn-sm" @click="setRole('backup')">{{ t('setBackupBtn') }}</button>
+          <button
+            class="btn btn-sm"
+            :class="state.hub_role !== 'backup' ? '' : 'btn-secondary'"
+            :disabled="busy || state.hub_role !== 'backup'"
+            @click="setRole('primary')"
+          >{{ t('setPrimaryBtn') }}</button>
+          <button
+            class="btn btn-sm"
+            :class="state.hub_role === 'backup' ? '' : 'btn-secondary'"
+            :disabled="busy || state.hub_role === 'backup'"
+            @click="setRole('backup')"
+          >{{ t('setBackupBtn') }}</button>
         </div>
       </div>
     </div>
 
     <div class="card">
       <h3>{{ t('switchOps') }}</h3>
-      <div class="row" style="margin-bottom: 14px;">
-        <input v-model="reason" class="input" style="width: 240px;" :placeholder="t('switchNotePh')" />
-        <label style="display: flex; align-items: center; gap: 6px; cursor: pointer;">
+      <div class="row" style="margin-bottom: 14px; align-items: flex-end; gap: 14px;">
+        <div class="field" style="margin-bottom: 0; width: 240px;">
+          <label>{{ t('switchReasonLabel') }}</label>
+          <input v-model="reason" class="input" :placeholder="t('switchNotePh')" />
+        </div>
+        <label style="display: flex; align-items: center; gap: 6px; cursor: pointer; padding-bottom: 6px;">
           <input type="checkbox" v-model="applyGate" />
           <span>{{ t('gateCheckbox') }}</span>
         </label>
       </div>
       <div class="row">
-        <button class="btn btn-danger-solid" @click="switchBackup">{{ t('btnSwitchBackup') }}</button>
+        <button
+          class="btn btn-danger-solid"
+          :disabled="busy || state?.mode === 'BACKUP_LOCKED'"
+          @click="requestSwitchBackup"
+        >
+          {{ state?.mode === 'BACKUP_LOCKED' ? t('alreadyBackupLocked') : t('btnSwitchBackup') }}
+        </button>
         <div class="spacer"></div>
         <label style="display: flex; align-items: center; gap: 6px; cursor: pointer;">
           <input type="checkbox" v-model="force" />
           <span>{{ t('forceFailbackCb') }}</span>
         </label>
-        <button class="btn btn-ok" @click="failback">{{ t('btnFailback') }}</button>
+        <button
+          class="btn btn-ok"
+          :disabled="busy || state?.mode === 'PRIMARY_ACTIVE'"
+          @click="failback"
+        >
+          {{ state?.mode === 'PRIMARY_ACTIVE' ? t('alreadyPrimaryActive') : t('btnFailback') }}
+        </button>
+      </div>
+
+      <div v-if="confirmSwitchOpen" class="alert-banner alert-warn" style="margin-top: 14px; margin-bottom: 0;">
+        <div style="font-weight: 600; margin-bottom: 4px;">{{ t('confirmSwitchTitle') }}</div>
+        <div style="font-size: 12.5px; margin-bottom: 10px;">
+          {{ applyGate ? t('confirmSwitchGateWarn') : t('confirmSwitchSoftWarn') }}
+        </div>
+        <div class="row" style="gap: 8px;">
+          <button class="btn btn-danger-solid btn-sm" :disabled="busy" @click="switchBackup">{{ t('btnConfirmSwitch') }}</button>
+          <button class="btn btn-secondary btn-sm" :disabled="busy" @click="confirmSwitchOpen = false">{{ t('btnCancel') }}</button>
+        </div>
+      </div>
+    </div>
+
+    <div class="card" style="padding: 12px 16px;">
+      <div class="row">
+        <button class="btn btn-ghost btn-sm" @click="showHaGuide = !showHaGuide">
+          {{ showHaGuide ? t('haGuideToggleHide') : t('haGuideToggleShow') }}
+        </button>
+      </div>
+      <div v-if="showHaGuide" class="muted" style="margin-top: 10px; font-size: 12.5px; line-height: 1.7;">
+        <div>{{ t('haGuideText1') }}</div>
+        <div>{{ t('haGuideText2') }}</div>
+        <div>{{ t('haGuideText3') }}</div>
       </div>
     </div>
 

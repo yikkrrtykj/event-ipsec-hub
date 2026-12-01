@@ -15,12 +15,16 @@ const activeFocusTs = ref<number | null>(props.focusTsMs ?? null)
 const autoRefreshSec = ref(15)
 const timeline = ref<SyncedTimelineResponse | null>(null)
 const errMsg = ref('')
+const failoverMode = ref('')
+const collectError = ref('')
 
 let timer: number | null = null
 
 async function loadSites() {
   try {
     const ov = await api<any>('/api/v1/overview')
+    failoverMode.value = ov.failover?.mode || ''
+    collectError.value = ov.collect_error || ''
     const ids: string[] = (ov.sites || []).map((r: any) => r.sample.site_id)
     siteOptions.value = Array.from(new Set(ids))
     if (siteOptions.value.length && !siteOptions.value.includes(site.value)) {
@@ -41,7 +45,15 @@ async function load() {
     } else {
       q.set('minutes', String(minutes.value))
     }
-    timeline.value = await api<SyncedTimelineResponse>(`/api/v1/diagnostics/timeline?${q}`)
+    const [tl, ov] = await Promise.all([
+      api<SyncedTimelineResponse>(`/api/v1/diagnostics/timeline?${q}`),
+      api<any>('/api/v1/overview').catch(() => null)
+    ])
+    timeline.value = tl
+    if (ov) {
+      failoverMode.value = ov.failover?.mode || ''
+      collectError.value = ov.collect_error || ''
+    }
   } catch (e: any) {
     errMsg.value = e.message
   }
@@ -135,6 +147,17 @@ onBeforeUnmount(() => {
     </div>
 
     <div v-if="errMsg" class="alert-banner alert-critical">{{ errMsg }}</div>
+
+    <div v-if="failoverMode === 'BACKUP_LOCKED'" class="alert-banner alert-warn">
+      <div class="row">
+        <span>{{ t('diagBackupLockedBanner') }}</span>
+        <div class="spacer"></div>
+        <button class="btn btn-secondary btn-sm" @click="emit('navigate', 'failover')">{{ t('openFailoverBtn') }}</button>
+      </div>
+    </div>
+    <div v-else-if="collectError" class="alert-banner alert-warn">
+      <span>{{ t('collectErrTitle') }}：{{ collectError }}</span>
+    </div>
 
     <template v-if="timeline">
       <div

@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { onMounted, ref } from 'vue'
 import QRCode from 'qrcode'
-import { Copy, Download, ExternalLink, KeyRound, Plus, ShieldCheck } from 'lucide-vue-next'
+import { Copy, Download, KeyRound, Plus, ShieldCheck } from 'lucide-vue-next'
 import { api, downloadTextFile, fmtDateTime } from '../api'
 import { t } from '../i18n'
 import { copyToClipboard, toast } from '../toast'
@@ -131,10 +131,6 @@ onMounted(load)
     <div class="page-header">
       <h2 class="page-title">{{ t('navSecurity') }}</h2>
       <div class="row" style="gap: 8px;">
-        <a href="/metrics" target="_blank" class="btn btn-secondary btn-sm" style="text-decoration: none;">
-          <ExternalLink :size="13" />
-          <span>{{ t('metricsLink') }}</span>
-        </a>
         <button class="btn btn-secondary btn-sm" @click="downloadSignoff">
           <Download :size="13" />
           <span>{{ t('exportSignoff') }}</span>

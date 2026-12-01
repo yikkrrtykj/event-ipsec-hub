@@ -13,6 +13,7 @@ import (
 	"math"
 	"net"
 	"net/http"
+	"net/netip"
 	"os"
 	"path"
 	"sort"
@@ -144,10 +145,11 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/v1/secrets/reveal", s.requireAdmin(s.handleRevealSecret))
 	mux.HandleFunc("POST /api/v1/profiles/{id}/export-peer", s.requireAuth(s.handleExportPeer))
 
-	// Single-tunnel live operations (reconnect / rekey / live diagnostics)
+	// Single-tunnel live operations (reconnect / rekey / live diagnostics / inner ping)
 	mux.HandleFunc("POST /api/v1/tunnels/{site}/reconnect", s.requireAdmin(s.handleTunnelReconnect))
 	mux.HandleFunc("POST /api/v1/tunnels/{site}/rekey", s.requireAdmin(s.handleTunnelRekey))
 	mux.HandleFunc("GET /api/v1/tunnels/{site}/diagnostics", s.requireAuth(s.handleTunnelDiagnostics))
+	mux.HandleFunc("POST /api/v1/tunnels/{site}/ping", s.requireAdmin(s.handleTunnelPing))
 
 	// Failover & #12 Hub Role Swap
 	mux.HandleFunc("GET /api/v1/failover", s.requireAuth(s.handleFailoverStatus))
@@ -1223,6 +1225,60 @@ func (s *Server) handleTunnelDiagnostics(w http.ResponseWriter, r *http.Request,
 	writeJSONResp(w, http.StatusOK, out)
 }
 
+func (s *Server) handleTunnelPing(w http.ResponseWriter, r *http.Request, _ sessionEntry) {
+	site := strings.TrimSpace(r.PathValue("site"))
+	if site == "" {
+		writeJSONResp(w, http.StatusBadRequest, map[string]any{"error": "Site ID is required."})
+		return
+	}
+	var req struct {
+		Target string `json:"target"`
+		Count  int    `json:"count"`
+	}
+	if err := decodeJSONBody(r, &req); err != nil {
+		writeJSONResp(w, http.StatusBadRequest, map[string]any{"error": "Invalid JSON."})
+		return
+	}
+	addr, err := netip.ParseAddr(strings.TrimSpace(req.Target))
+	if err != nil || !addr.Is4() {
+		writeJSONResp(w, http.StatusBadRequest, map[string]any{"error": "Target must be a valid IPv4 address."})
+		return
+	}
+	count := req.Count
+	if count < 1 || count > 5 {
+		count = 3
+	}
+	if s.agent == nil {
+		if s.cfg.DemoMode {
+			writeJSONResp(w, http.StatusOK, map[string]any{
+				"status":         "PASS",
+				"site_id":        site,
+				"target":         addr.String(),
+				"source_ip":      "169.254.201.1",
+				"xfrm_interface": "ivp000000c9",
+				"count":          count,
+				"loss_pct":       0.0,
+				"avg_rtt_ms":     18.4,
+				"raw_output":     fmt.Sprintf("(演示模式) PING %s from 169.254.201.1: %d packets transmitted, %d received, 0%% packet loss, rtt avg = 18.4 ms", addr.String(), count, count),
+				"captured_at_ms": time.Now().UnixMilli(),
+			})
+			return
+		}
+		writeJSONResp(w, http.StatusServiceUnavailable, map[string]any{"error": "Gateway Agent is offline."})
+		return
+	}
+	var out map[string]any
+	if err := s.agent.Call(r.Context(), rpc.MethodProbePing, rpc.ProbePingParams{
+		Site:   site,
+		Target: addr.String(),
+		Count:  count,
+	}, &out); err != nil {
+		writeJSONResp(w, http.StatusBadGateway, map[string]any{"error": err.Error()})
+		return
+	}
+	writeJSONResp(w, http.StatusOK, out)
+}
+
 func (s *Server) handleFailoverStatus(w http.ResponseWriter, _ *http.Request, _ sessionEntry) {
 	st, err := failover.LoadState(s.cfg.FailoverStateFile)
 	if err != nil {
@@ -1248,7 +1304,7 @@ func (s *Server) handleFailoverSwitchBackup(w http.ResponseWriter, r *http.Reque
 		writeJSONResp(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
 		return
 	}
-	if req.ApplyGate && s.agent != nil {
+	if req.ApplyGate && s.agent != nil && out["action"] != "NOOP_ALREADY_BACKUP" {
 		var gate map[string]any
 		if gerr := s.agent.Call(r.Context(), rpc.MethodFailoverGate, rpc.FailoverGateParams{Locked: true, Operator: sess.Username}, &gate); gerr == nil {
 			out["hub_gate"] = gate

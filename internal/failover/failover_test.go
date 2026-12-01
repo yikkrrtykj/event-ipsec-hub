@@ -61,6 +61,21 @@ func TestBothUnhealthyAndHubRoleSwap(t *testing.T) {
 	if err != nil || sw["status"] != "PASS" || ctrl.State.HubRole != "backup" {
 		t.Fatalf("expected hub role backup, got %v err=%v", sw, err)
 	}
+	histLen := len(ctrl.State.History)
+	swDup, err := ctrl.SetHubRole("backup", "ops-lead", 21)
+	if err != nil || swDup["action"] != "NOOP_HUB_ROLE_UNCHANGED" || len(ctrl.State.History) != histLen {
+		t.Fatalf("expected NOOP_HUB_ROLE_UNCHANGED without duplicate history, got %v", swDup)
+	}
+
+	b1, err := ctrl.ManualSwitchToBackup("ops-lead", true, "drill", 30)
+	if err != nil || b1["action"] != "SWITCH_TO_BACKUP" {
+		t.Fatalf("expected SWITCH_TO_BACKUP, got %v err=%v", b1, err)
+	}
+	bHistLen := len(ctrl.State.History)
+	b2, err := ctrl.ManualSwitchToBackup("ops-lead", true, "drill-again", 31)
+	if err != nil || b2["action"] != "NOOP_ALREADY_BACKUP" || len(ctrl.State.History) != bHistLen {
+		t.Fatalf("expected NOOP_ALREADY_BACKUP without duplicate history, got %v", b2)
+	}
 }
 
 func TestObserveMatrix(t *testing.T) {
