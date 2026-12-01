@@ -55,12 +55,15 @@ type Config struct {
 // Server implements the non-root Web console, REST/SSE API, auth/allowlist middleware,
 // and delegates privileged Hub operations to root `agent` over Unix Socket RPC.
 type Server struct {
-	cfg      Config
-	store    *storage.Store
-	agent    rpc.Client
-	guard    *BruteForceGuard
-	mu       sync.RWMutex
-	sessions map[string]sessionEntry
+	cfg            Config
+	store          *storage.Store
+	agent          rpc.Client
+	guard          *BruteForceGuard
+	mu             sync.RWMutex
+	failoverMu     sync.Mutex
+	autoMu         sync.RWMutex
+	lastAutoStatus map[string]any
+	sessions       map[string]sessionEntry
 }
 
 func NewServer(cfg Config, store *storage.Store, agentClient rpc.Client) *Server {
@@ -190,6 +193,8 @@ func (s *Server) Handler() http.Handler {
 }
 
 func (s *Server) Serve(ctx context.Context) error {
+	go s.runAutoFailoverLoop(ctx)
+
 	httpSrv := &http.Server{
 		Addr:              s.cfg.ListenAddr,
 		Handler:           s.Handler(),
@@ -1309,20 +1314,29 @@ func (s *Server) handleFailoverSwitchBackup(w http.ResponseWriter, r *http.Reque
 		ForceUnverifiedBackup bool   `json:"force_unverified_backup"`
 	}
 	_ = decodeJSONBody(r, &req)
+
+	s.failoverMu.Lock()
 	ctrl, err := failover.NewController(s.cfg.FailoverStateFile, 3, 180)
 	if err != nil {
+		s.failoverMu.Unlock()
 		writeJSONResp(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
 		return
 	}
+	var peerCfg PeerHubConfig
+	needPeerCheck := false
+	if !req.ForceUnverifiedBackup && ctrl.State.Mode != "BACKUP_LOCKED" && ctrl.State.HubRole != "backup" {
+		if loaded, perr := s.loadPeerHubConfig(); perr == nil &&
+			loaded.Enabled &&
+			strings.TrimSpace(loaded.PeerURL) != "" &&
+			strings.TrimSpace(loaded.SharedToken) != "" {
+			peerCfg = loaded
+			needPeerCheck = true
+		}
+	}
+	s.failoverMu.Unlock()
 
 	var peerCheckPtr *PeerCheckResult
-	if peerCfg, perr := s.loadPeerHubConfig(); perr == nil &&
-		peerCfg.Enabled &&
-		strings.TrimSpace(peerCfg.PeerURL) != "" &&
-		strings.TrimSpace(peerCfg.SharedToken) != "" &&
-		ctrl.State.Mode != "BACKUP_LOCKED" &&
-		ctrl.State.HubRole != "backup" &&
-		!req.ForceUnverifiedBackup {
+	if needPeerCheck {
 		check := s.queryPeerStatus(r.Context(), peerCfg)
 		peerCheckPtr = &check
 		if !check.Reachable || check.Peer == nil || !check.Peer.HealthyForTakeover {
@@ -1342,7 +1356,15 @@ func (s *Server) handleFailoverSwitchBackup(w http.ResponseWriter, r *http.Reque
 		}
 	}
 
+	s.failoverMu.Lock()
+	ctrl, err = failover.NewController(s.cfg.FailoverStateFile, 3, 180)
+	if err != nil {
+		s.failoverMu.Unlock()
+		writeJSONResp(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+		return
+	}
 	out, err := ctrl.ManualSwitchToBackup(sess.Username, true, req.Reason, 0)
+	s.failoverMu.Unlock()
 	if err != nil {
 		writeJSONResp(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
 		return
@@ -1366,12 +1388,16 @@ func (s *Server) handleFailoverFailback(w http.ResponseWriter, r *http.Request, 
 		ApplyGate bool `json:"apply_gate"`
 	}
 	_ = decodeJSONBody(r, &req)
+
+	s.failoverMu.Lock()
 	ctrl, err := failover.NewController(s.cfg.FailoverStateFile, 3, 180)
 	if err != nil {
+		s.failoverMu.Unlock()
 		writeJSONResp(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
 		return
 	}
 	out, err := ctrl.ConfirmFailback(sess.Username, true, req.Force, 0)
+	s.failoverMu.Unlock()
 	if err != nil {
 		writeJSONResp(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
 		return
@@ -1398,12 +1424,16 @@ func (s *Server) handleFailoverSetRole(w http.ResponseWriter, r *http.Request, s
 		writeJSONResp(w, http.StatusBadRequest, map[string]any{"error": "Invalid JSON."})
 		return
 	}
+
+	s.failoverMu.Lock()
 	ctrl, err := failover.NewController(s.cfg.FailoverStateFile, 3, 180)
 	if err != nil {
+		s.failoverMu.Unlock()
 		writeJSONResp(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
 		return
 	}
 	out, err := ctrl.SetHubRole(req.Role, sess.Username, 0)
+	s.failoverMu.Unlock()
 	if err != nil {
 		writeJSONResp(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
 		return

@@ -518,6 +518,17 @@ const dict: Record<Lang, Record<string, string>> = {
     btnForceSwitchUnverified: '我已知晓风险，仍要强制切换',
     peerStripTitle: '双机联动',
     peerManageBtn: '联动管理',
+    autoFoTitle: '断线超时自动切备（防傻等重连）',
+    autoFoOnPill: '自动切备已开启（超 {sec} 秒切换）',
+    autoFoOffPill: '自动切备未开启（仅手动）',
+    autoFoEnableCb: '主网关断线超过重连等待时间仍未恢复时，自动切换并锁定至备网关',
+    autoFoIntervalLabel: '健康检测周期 (秒, 5-60)',
+    autoFoThresholdLabel: '连续失败次数 (2-20)',
+    autoFoApplyGateCb: '自动切备时同步关闭本端 XFRM 通道（推荐，让山石立刻切流并防震荡）',
+    autoFoPreviewFmt: '当前策略：主路断线后等待约 {sec} 秒仍未重连成功，且实时确认备网关在线健康时，自动锁定备路并发送飞书告警（切备后不会自动回切，需人工确认）。',
+    autoFoHillstoneNote: '提示：若主网关整台服务器死机/断电，需配合山石防火墙上的双隧道静态路由（tunnel1 优先级 10 + NQA 探测主口，tunnel2 优先级 20 连备机）实现无盲区自动切换。',
+    btnSaveAutoFo: '保存自动切备策略',
+    msgAutoFoSaved: '超时自动切备策略已保存。',
 
     // AlertsView
     feishuTitle: '飞书通知',
@@ -1060,6 +1071,17 @@ const dict: Record<Lang, Record<string, string>> = {
     btnForceSwitchUnverified: 'Force Switch Anyway',
     peerStripTitle: 'Dual-Hub Link',
     peerManageBtn: 'Manage Link',
+    autoFoTitle: 'Auto-Failover on Reconnect Timeout',
+    autoFoOnPill: 'Auto-Failover On ({sec}s timeout)',
+    autoFoOffPill: 'Auto-Failover Off (Manual)',
+    autoFoEnableCb: 'Automatically switch & lock to backup when primary stays down beyond timeout',
+    autoFoIntervalLabel: 'Check Interval (s, 5-60)',
+    autoFoThresholdLabel: 'Failure Threshold (2-20)',
+    autoFoApplyGateCb: 'Bring local XFRM interfaces down on auto-failover (recommended to prevent flapping)',
+    autoFoPreviewFmt: 'Policy: after ~{sec}s of continuous primary failure with a healthy backup peer, auto-lock backup and alert Feishu (manual failback required).',
+    autoFoHillstoneNote: 'Note: To also cover total Primary VM power loss, configure dual static routes on Hillstone (tunnel1 Metric 10 + NQA track, tunnel2 Metric 20 to Backup).',
+    btnSaveAutoFo: 'Save Auto-Failover Policy',
+    msgAutoFoSaved: 'Auto-failover policy saved.',
 
     // AlertsView
     feishuTitle: 'Feishu Webhook',
@@ -1224,7 +1246,10 @@ export function eventCategoryLabel(cat: string): string {
     TUNNEL_REKEY: '手动重协商',
     ACL_DROP: '策略拦截',
     FAILOVER_GATE_LOCKED: '切备关闭通道',
-    FAILOVER_GATE_UNLOCKED: '回切开启通道'
+    FAILOVER_GATE_UNLOCKED: '回切开启通道',
+    AUTO_FAILOVER_TO_BACKUP: '超时自动切备',
+    ALERT_BOTH_UNHEALTHY: '双路异常接管',
+    MANUAL_STOP: '双路异常接管'
   }
   const en: Record<string, string> = {
     IKE_UP: 'IKE Up',
@@ -1238,7 +1263,10 @@ export function eventCategoryLabel(cat: string): string {
     TUNNEL_REKEY: 'Manual Rekey',
     ACL_DROP: 'ACL Drop',
     FAILOVER_GATE_LOCKED: 'Gate Locked',
-    FAILOVER_GATE_UNLOCKED: 'Gate Unlocked'
+    FAILOVER_GATE_UNLOCKED: 'Gate Unlocked',
+    AUTO_FAILOVER_TO_BACKUP: 'Auto Failover',
+    ALERT_BOTH_UNHEALTHY: 'Both Paths Down',
+    MANUAL_STOP: 'Manual Hold'
   }
   const map = isEn ? en : zh
   if (map[cat]) return map[cat]
@@ -1266,7 +1294,9 @@ export function alertRuleNameLabel(name: string): string {
     IpsecXfrmErrorSpike: '加解密 / MTU 异常突增',
     XfrmErrorSpike: '加解密 / MTU 异常突增',
     IpsecFrequentRekey: '隧道频繁重协商抖动',
-    FrequentRekeys: '隧道频繁重协商抖动'
+    FrequentRekeys: '隧道频繁重协商抖动',
+    AutoFailoverToBackup: '超时自动切换至备路',
+    BothPathsUnhealthy: '主备双路异常人工接管'
   }
   const en: Record<string, string> = {
     IpsecIkeDown: 'IKE Session Down',
@@ -1280,7 +1310,9 @@ export function alertRuleNameLabel(name: string): string {
     IpsecXfrmErrorSpike: 'XFRM Crypto/MTU Error Spike',
     XfrmErrorSpike: 'XFRM Crypto/MTU Error Spike',
     IpsecFrequentRekey: 'Frequent Tunnel Rekeys',
-    FrequentRekeys: 'Frequent Tunnel Rekeys'
+    FrequentRekeys: 'Frequent Tunnel Rekeys',
+    AutoFailoverToBackup: 'Auto-Failover to Backup',
+    BothPathsUnhealthy: 'Both Paths Unhealthy'
   }
   return (lang.value === 'en' ? en[name] : zh[name]) || name
 }
@@ -1320,17 +1352,21 @@ export function failoverEventLabel(ev: string): string {
     MANUAL_SWITCH_TO_BACKUP: '手动切换至备路',
     MANUAL_FAILBACK_TO_PRIMARY: '人工确认回切主路',
     AUTO_SWITCH_TO_BACKUP: '自动切换至备路',
+    AUTO_FAILOVER_TO_BACKUP: '超时自动切换至备路',
     PRIMARY_RECOVERY_READY: '主路观察期达标',
     HUB_ROLE_UPDATED: '修改网关主备角色',
-    ALERT_BOTH_UNHEALTHY: '主备双路异常'
+    ALERT_BOTH_UNHEALTHY: '主备双路异常',
+    MANUAL_STOP: '双路异常人工接管'
   }
   const en: Record<string, string> = {
     MANUAL_SWITCH_TO_BACKUP: 'Manual Switch to Backup',
     MANUAL_FAILBACK_TO_PRIMARY: 'Manual Failback to Primary',
     AUTO_SWITCH_TO_BACKUP: 'Auto Switch to Backup',
+    AUTO_FAILOVER_TO_BACKUP: 'Auto Failover to Backup',
     PRIMARY_RECOVERY_READY: 'Primary Ready for Failback',
     HUB_ROLE_UPDATED: 'Hub Role Updated',
-    ALERT_BOTH_UNHEALTHY: 'Both Paths Unhealthy'
+    ALERT_BOTH_UNHEALTHY: 'Both Paths Unhealthy',
+    MANUAL_STOP: 'Manual Hold'
   }
   return (isEn ? en[ev] : zh[ev]) || ev || '-'
 }

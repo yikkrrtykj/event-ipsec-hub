@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { onMounted, ref } from 'vue'
+import { computed, onMounted, ref } from 'vue'
 import { api, fmtDateTime } from '../api'
 import { failoverEventLabel, failoverModeLabel, t } from '../i18n'
 import { copyToClipboard, toast } from '../toast'
@@ -40,6 +40,19 @@ const syncBusy = ref(false)
 const syncResult = ref<any>(null)
 const syncErr = ref('')
 
+const autoFoSaving = ref(false)
+const autoFoForm = ref({
+  enabled: false,
+  interval_sec: 10,
+  threshold: 3,
+  apply_gate: true
+})
+const autoTimeoutSec = computed(() => {
+  const iv = Math.min(60, Math.max(5, Number(autoFoForm.value.interval_sec) || 10))
+  const th = Math.min(20, Math.max(2, Number(autoFoForm.value.threshold) || 3))
+  return iv * th
+})
+
 async function load() {
   errMsg.value = ''
   try {
@@ -62,6 +75,12 @@ async function loadPeerConfig() {
       shared_token: '',
       allow_insecure_tls: cfg.allow_insecure_tls !== false,
       pinned_cert_sha256: cfg.pinned_cert_sha256 || ''
+    }
+    autoFoForm.value = {
+      enabled: Boolean(cfg.auto_failover_enabled),
+      interval_sec: Number(cfg.auto_failover_interval_sec) || 10,
+      threshold: Number(cfg.auto_failover_threshold) || 3,
+      apply_gate: cfg.auto_failover_apply_gate !== false
     }
     if (cfg.enabled) {
       await loadPeerStatus()
@@ -170,6 +189,44 @@ async function runSyncToPeer() {
     toast.error(e.message)
   } finally {
     syncBusy.value = false
+  }
+}
+
+async function saveAutoFailover() {
+  if (!peerConfig.value?.enabled) return
+  autoFoSaving.value = true
+  errMsg.value = ''
+  try {
+    const iv = Math.min(60, Math.max(5, Math.round(Number(autoFoForm.value.interval_sec) || 10)))
+    const th = Math.min(20, Math.max(2, Math.round(Number(autoFoForm.value.threshold) || 3)))
+    const cfg = await api('/api/v1/peer-hub', {
+      method: 'PUT',
+      body: JSON.stringify({
+        enabled: true,
+        peer_name: peerConfig.value.peer_name || '',
+        peer_url: peerConfig.value.peer_url || '',
+        keep_token: true,
+        allow_insecure_tls: peerConfig.value.allow_insecure_tls !== false,
+        pinned_cert_sha256: peerConfig.value.pinned_cert_sha256 || '',
+        auto_failover_enabled: autoFoForm.value.enabled,
+        auto_failover_interval_sec: iv,
+        auto_failover_threshold: th,
+        auto_failover_apply_gate: autoFoForm.value.apply_gate
+      })
+    })
+    peerConfig.value = cfg
+    autoFoForm.value = {
+      enabled: Boolean(cfg.auto_failover_enabled),
+      interval_sec: Number(cfg.auto_failover_interval_sec) || 10,
+      threshold: Number(cfg.auto_failover_threshold) || 3,
+      apply_gate: cfg.auto_failover_apply_gate !== false
+    }
+    toast.success(t('msgAutoFoSaved'))
+  } catch (e: any) {
+    errMsg.value = e.message
+    toast.error(e.message)
+  } finally {
+    autoFoSaving.value = false
   }
 }
 
@@ -420,6 +477,48 @@ onMounted(load)
             <div v-if="syncResult.warnings?.length" style="margin-top: 6px; font-size: 12px;">
               <div v-for="(w, idx) in syncResult.warnings" :key="idx">• {{ w }}</div>
             </div>
+          </div>
+        </div>
+
+        <!-- Level 3 Auto-Failover After Reconnect Timeout -->
+        <div
+          v-if="state?.hub_role !== 'backup'"
+          style="margin-top: 12px; padding-top: 12px; border-top: 1px solid var(--border);"
+        >
+          <div class="row" style="margin-bottom: 8px; gap: 8px;">
+            <span style="font-weight: 600; font-size: 13px;">{{ t('autoFoTitle') }}</span>
+            <span class="pill" :class="peerConfig.auto_failover_enabled ? 'pill-ok' : 'pill-unknown'">
+              {{ peerConfig.auto_failover_enabled ? t('autoFoOnPill', { sec: (peerConfig.auto_failover_interval_sec || 10) * (peerConfig.auto_failover_threshold || 3) }) : t('autoFoOffPill') }}
+            </span>
+          </div>
+          <label style="display: flex; align-items: center; gap: 8px; cursor: pointer; margin-bottom: 10px; font-size: 12.5px;">
+            <input type="checkbox" v-model="autoFoForm.enabled" />
+            <span>{{ t('autoFoEnableCb') }}</span>
+          </label>
+          <div class="grid-2" style="margin-bottom: 10px;">
+            <div class="field" style="margin-bottom: 0;">
+              <label>{{ t('autoFoIntervalLabel') }}</label>
+              <input v-model.number="autoFoForm.interval_sec" type="number" min="5" max="60" class="input" />
+            </div>
+            <div class="field" style="margin-bottom: 0;">
+              <label>{{ t('autoFoThresholdLabel') }}</label>
+              <input v-model.number="autoFoForm.threshold" type="number" min="2" max="20" class="input" />
+            </div>
+          </div>
+          <label style="display: flex; align-items: center; gap: 8px; cursor: pointer; margin-bottom: 8px; font-size: 12.5px;">
+            <input type="checkbox" v-model="autoFoForm.apply_gate" />
+            <span>{{ t('autoFoApplyGateCb') }}</span>
+          </label>
+          <div class="muted" style="font-size: 12px; margin-bottom: 6px;">
+            {{ t('autoFoPreviewFmt', { sec: autoTimeoutSec }) }}
+          </div>
+          <div class="muted" style="font-size: 12px; margin-bottom: 10px;">
+            {{ t('autoFoHillstoneNote') }}
+          </div>
+          <div class="row">
+            <button class="btn btn-secondary btn-sm" :disabled="autoFoSaving" @click="saveAutoFailover">
+              {{ t('btnSaveAutoFo') }}
+            </button>
           </div>
         </div>
       </div>

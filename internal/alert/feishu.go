@@ -129,6 +129,10 @@ func alertRuleTitleZH(name string) string {
 		return "加解密 / MTU 异常突增"
 	case "IpsecFrequentRekey", "FrequentRekeys":
 		return "隧道频繁重协商抖动"
+	case "AutoFailoverToBackup":
+		return "超时自动切换至备路"
+	case "BothPathsUnhealthy":
+		return "主备双路异常人工接管"
 	default:
 		if name == "" {
 			return "VPN 链路事件"

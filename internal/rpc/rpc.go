@@ -44,6 +44,7 @@ const (
 	MethodSyncAllowlist    = "firewall.sync_web_allowlist"
 	MethodSaveAlertChannel = "alert.save_channel"
 	MethodTestAlertChannel = "alert.test_channel"
+	MethodNotifyFailover   = "alert.notify_failover"
 )
 
 type ApplyParams struct {
@@ -117,6 +118,13 @@ type TestAlertChannelParams struct {
 	WebhookURL string `json:"webhook_url,omitempty"`
 	Secret     string `json:"secret,omitempty"`
 	Operator   string `json:"operator"`
+}
+
+type NotifyFailoverParams struct {
+	AlertName string `json:"alert_name"`
+	Severity  string `json:"severity"`
+	RootCause string `json:"root_cause"`
+	Message   string `json:"message"`
 }
 
 // Handler executes one validated RPC method on the privileged agent side.

@@ -387,6 +387,53 @@ func (d *Daemon) HandleRPC(ctx context.Context, method string, raw json.RawMessa
 		}
 		return map[string]any{"status": "PASS", "masked_url": alert.MaskFeishuURL(targetURL)}, nil
 
+	case rpc.MethodNotifyFailover:
+		var p rpc.NotifyFailoverParams
+		if err := json.Unmarshal(raw, &p); err != nil {
+			return nil, secureio.Stop("Invalid failover notification parameters.")
+		}
+		sev := strings.TrimSpace(p.Severity)
+		if sev == "" {
+			sev = "critical"
+		}
+		rec := storage.AlertHistoryRecord{
+			TsMs:        time.Now().UnixMilli(),
+			Fingerprint: "failover:" + strings.TrimSpace(p.AlertName),
+			AlertName:   strings.TrimSpace(p.AlertName),
+			Status:      "FIRING",
+			Severity:    sev,
+			Source:      "self_hosted_hub",
+			SiteID:      "hub",
+			RootCause:   strings.TrimSpace(p.RootCause),
+			Message:     p.Message,
+		}
+		existing, ok, err := alert.LoadFeishuChannel(d.cfg.AlertChannelFile)
+		if err != nil || !ok || !existing.Enabled || strings.TrimSpace(existing.WebhookURL) == "" {
+			if d.store != nil {
+				_ = d.store.RecordAlert(rec)
+			}
+			return map[string]any{"status": "SKIP", "delivered": false}, nil
+		}
+		if _, err := alert.ValidateFeishuTarget(existing.WebhookURL, d.cfg.AllowLoopback); err != nil {
+			rec.Error = err.Error()
+			if d.store != nil {
+				_ = d.store.RecordAlert(rec)
+			}
+			return nil, err
+		}
+		deliverErr := alert.DeliverFeishuCard(ctx, nil, existing.WebhookURL, []byte(existing.Secret), alert.BuildAlertFeishuCard(rec))
+		rec.Delivered = deliverErr == nil
+		if deliverErr != nil {
+			rec.Error = deliverErr.Error()
+		}
+		if d.store != nil {
+			_ = d.store.RecordAlert(rec)
+		}
+		if deliverErr != nil {
+			return nil, deliverErr
+		}
+		return map[string]any{"status": "PASS", "delivered": true}, nil
+
 	case rpc.MethodSyncAllowlist:
 		var p rpc.SyncAllowlistParams
 		if err := json.Unmarshal(raw, &p); err != nil {

@@ -36,13 +36,42 @@ const peerTokenHeader = "X-IPsecVPN-Peer-Token"
 
 // PeerHubConfig persists optional dual-hub pairing settings under /var/lib/ipsecvpn-web/peer-hub.json.
 type PeerHubConfig struct {
-	Enabled          bool   `json:"enabled"`
-	PeerName         string `json:"peer_name"`
-	PeerURL          string `json:"peer_url"`
-	SharedToken      string `json:"shared_token"`
-	AllowInsecureTLS bool   `json:"allow_insecure_tls"`
-	PinnedCertSHA256 string `json:"pinned_cert_sha256,omitempty"`
-	UpdatedAt        int64  `json:"updated_at"`
+	Enabled               bool   `json:"enabled"`
+	PeerName              string `json:"peer_name"`
+	PeerURL               string `json:"peer_url"`
+	SharedToken           string `json:"shared_token"`
+	AllowInsecureTLS      bool   `json:"allow_insecure_tls"`
+	PinnedCertSHA256      string `json:"pinned_cert_sha256,omitempty"`
+	AutoFailoverEnabled   bool   `json:"auto_failover_enabled"`
+	AutoFailoverInterval  int    `json:"auto_failover_interval_sec"`
+	AutoFailoverThreshold int    `json:"auto_failover_threshold"`
+	AutoFailoverApplyGate *bool  `json:"auto_failover_apply_gate,omitempty"`
+	UpdatedAt             int64  `json:"updated_at"`
+}
+
+func effectiveAutoFailover(cfg PeerHubConfig) (enabled bool, intervalSec int, threshold int, applyGate bool) {
+	intervalSec = cfg.AutoFailoverInterval
+	if intervalSec <= 0 {
+		intervalSec = 10
+	} else if intervalSec < 5 {
+		intervalSec = 5
+	} else if intervalSec > 60 {
+		intervalSec = 60
+	}
+	threshold = cfg.AutoFailoverThreshold
+	if threshold <= 0 {
+		threshold = 3
+	} else if threshold < 2 {
+		threshold = 2
+	} else if threshold > 20 {
+		threshold = 20
+	}
+	applyGate = true
+	if cfg.AutoFailoverApplyGate != nil {
+		applyGate = *cfg.AutoFailoverApplyGate
+	}
+	enabled = cfg.Enabled && cfg.AutoFailoverEnabled
+	return enabled, intervalSec, threshold, applyGate
 }
 
 type PeerSiteSummary struct {
@@ -490,17 +519,26 @@ func (s *Server) queryPeerStatus(ctx context.Context, cfg PeerHubConfig) PeerChe
 }
 
 func (s *Server) peerConfigSummary(cfg PeerHubConfig) map[string]any {
-	return map[string]any{
-		"enabled":            cfg.Enabled,
-		"peer_name":          cfg.PeerName,
-		"peer_url":           cfg.PeerURL,
-		"has_token":          strings.TrimSpace(cfg.SharedToken) != "",
-		"masked_token":       maskToken(cfg.SharedToken),
-		"allow_insecure_tls": cfg.AllowInsecureTLS,
-		"pinned_cert_sha256": cfg.PinnedCertSHA256,
-		"local_cert_sha256":  s.localCertSHA256(),
-		"updated_at":         cfg.UpdatedAt,
+	_, intervalSec, threshold, applyGate := effectiveAutoFailover(cfg)
+	out := map[string]any{
+		"enabled":                   cfg.Enabled,
+		"peer_name":                 cfg.PeerName,
+		"peer_url":                  cfg.PeerURL,
+		"has_token":                 strings.TrimSpace(cfg.SharedToken) != "",
+		"masked_token":              maskToken(cfg.SharedToken),
+		"allow_insecure_tls":        cfg.AllowInsecureTLS,
+		"pinned_cert_sha256":        cfg.PinnedCertSHA256,
+		"local_cert_sha256":         s.localCertSHA256(),
+		"auto_failover_enabled":     cfg.AutoFailoverEnabled,
+		"auto_failover_interval_sec": intervalSec,
+		"auto_failover_threshold":   threshold,
+		"auto_failover_apply_gate":  applyGate,
+		"updated_at":                cfg.UpdatedAt,
 	}
+	if rt := s.getLastAutoStatus(); rt != nil {
+		out["auto_failover_runtime"] = rt
+	}
+	return out
 }
 
 func (s *Server) handleGetPeerHub(w http.ResponseWriter, _ *http.Request, _ sessionEntry) {
@@ -514,14 +552,18 @@ func (s *Server) handleGetPeerHub(w http.ResponseWriter, _ *http.Request, _ sess
 
 func (s *Server) handlePutPeerHub(w http.ResponseWriter, r *http.Request, sess sessionEntry) {
 	var req struct {
-		Enabled          bool   `json:"enabled"`
-		PeerName         string `json:"peer_name"`
-		PeerURL          string `json:"peer_url"`
-		SharedToken      string `json:"shared_token"`
-		KeepToken        bool   `json:"keep_token"`
-		GenerateToken    bool   `json:"generate_token"`
-		AllowInsecureTLS *bool  `json:"allow_insecure_tls"`
-		PinnedCertSHA256 string `json:"pinned_cert_sha256"`
+		Enabled               bool   `json:"enabled"`
+		PeerName              string `json:"peer_name"`
+		PeerURL               string `json:"peer_url"`
+		SharedToken           string `json:"shared_token"`
+		KeepToken             bool   `json:"keep_token"`
+		GenerateToken         bool   `json:"generate_token"`
+		AllowInsecureTLS      *bool  `json:"allow_insecure_tls"`
+		PinnedCertSHA256      string `json:"pinned_cert_sha256"`
+		AutoFailoverEnabled   *bool  `json:"auto_failover_enabled"`
+		AutoFailoverInterval  *int   `json:"auto_failover_interval_sec"`
+		AutoFailoverThreshold *int   `json:"auto_failover_threshold"`
+		AutoFailoverApplyGate *bool  `json:"auto_failover_apply_gate"`
 	}
 	if err := decodeJSONBody(r, &req); err != nil {
 		writeJSONResp(w, http.StatusBadRequest, map[string]any{"error": "Invalid JSON."})
@@ -579,25 +621,56 @@ func (s *Server) handlePutPeerHub(w http.ResponseWriter, r *http.Request, sess s
 		allowInsecure = *req.AllowInsecureTLS
 	}
 
-	next := PeerHubConfig{
-		Enabled:          req.Enabled,
-		PeerName:         strings.TrimSpace(req.PeerName),
-		PeerURL:          normalizedURL,
-		SharedToken:      token,
-		AllowInsecureTLS: allowInsecure,
-		PinnedCertSHA256: pinnedFP,
-		UpdatedAt:        time.Now().UnixMilli(),
+	autoEnabled := cur.AutoFailoverEnabled
+	if req.AutoFailoverEnabled != nil {
+		autoEnabled = *req.AutoFailoverEnabled
 	}
+	autoInterval := cur.AutoFailoverInterval
+	if req.AutoFailoverInterval != nil {
+		autoInterval = *req.AutoFailoverInterval
+	}
+	autoThreshold := cur.AutoFailoverThreshold
+	if req.AutoFailoverThreshold != nil {
+		autoThreshold = *req.AutoFailoverThreshold
+	}
+	autoApplyGate := cur.AutoFailoverApplyGate
+	if req.AutoFailoverApplyGate != nil {
+		v := *req.AutoFailoverApplyGate
+		autoApplyGate = &v
+	}
+
+	next := PeerHubConfig{
+		Enabled:               req.Enabled,
+		PeerName:              strings.TrimSpace(req.PeerName),
+		PeerURL:               normalizedURL,
+		SharedToken:           token,
+		AllowInsecureTLS:      allowInsecure,
+		PinnedCertSHA256:      pinnedFP,
+		AutoFailoverEnabled:   autoEnabled,
+		AutoFailoverInterval:  autoInterval,
+		AutoFailoverThreshold: autoThreshold,
+		AutoFailoverApplyGate: autoApplyGate,
+		UpdatedAt:             time.Now().UnixMilli(),
+	}
+	_, nextInterval, nextThreshold, nextGate := effectiveAutoFailover(next)
+	next.AutoFailoverInterval = nextInterval
+	next.AutoFailoverThreshold = nextThreshold
+	next.AutoFailoverApplyGate = &nextGate
+
 	if err := s.savePeerHubConfig(next); err != nil {
 		writeJSONResp(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
 		return
 	}
 
 	_ = s.store.RecordAudit(sess.Username, extractClientIP(r.RemoteAddr), "save_peer_hub", next.PeerURL, "PASS", map[string]any{
-		"enabled":            next.Enabled,
-		"peer_name":          next.PeerName,
-		"allow_insecure_tls": next.AllowInsecureTLS,
-		"has_pinned_cert":    next.PinnedCertSHA256 != "",
+		"enabled":                   next.Enabled,
+		"peer_name":                 next.PeerName,
+		"allow_insecure_tls":        next.AllowInsecureTLS,
+		"has_pinned_cert":           next.PinnedCertSHA256 != "",
+		"auto_failover_enabled":     next.AutoFailoverEnabled,
+		"auto_failover_interval_sec": next.AutoFailoverInterval,
+		"auto_failover_threshold":   next.AutoFailoverThreshold,
+		"auto_failover_apply_gate":  nextGate,
 	})
 
 	resp := s.peerConfigSummary(next)
