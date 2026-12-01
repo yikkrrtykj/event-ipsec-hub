@@ -23,6 +23,8 @@ const pingCount = ref(3)
 const pingBusy = ref(false)
 const pingResult = ref<any>(null)
 const pingErr = ref('')
+const peerStatus = ref<any>(null)
+const peerLoading = ref(false)
 let timer: number | null = null
 
 const siteRows = computed(() => (overview.value?.sites || []) as Array<{ sample: MetricSample; diagnosis: DiagnosisResult; meta?: any }>)
@@ -42,8 +44,24 @@ async function load() {
   errMsg.value = ''
   try {
     overview.value = await api('/api/v1/overview')
+    if (overview.value?.peer_hub?.enabled) {
+      loadPeerStatus()
+    } else {
+      peerStatus.value = null
+    }
   } catch (e: any) {
     errMsg.value = e.message
+  }
+}
+
+async function loadPeerStatus() {
+  peerLoading.value = true
+  try {
+    peerStatus.value = await api('/api/v1/peer-hub/status')
+  } catch {
+    // keep previous or ignore
+  } finally {
+    peerLoading.value = false
   }
 }
 
@@ -293,6 +311,28 @@ onBeforeUnmount(() => {
             />
           </div>
           <div class="kpi-sub">{{ causeLabel(overview.overall.code) }}</div>
+        </div>
+      </div>
+
+      <!-- Dual-Hub Peer Status Strip (only when linked) -->
+      <div v-if="overview.peer_hub?.enabled" class="card" style="padding: 10px 16px; margin-bottom: 14px;">
+        <div class="row" style="gap: 12px; flex-wrap: wrap;">
+          <span class="muted" style="font-size: 12.5px; font-weight: 600;">{{ t('peerStripTitle') }}</span>
+          <StatusDot
+            v-if="peerStatus"
+            :state="peerStatus.reachable && peerStatus.peer?.healthy_for_takeover ? 'ok' : peerStatus.reachable ? 'warn' : 'critical'"
+            :label="peerStatus.reachable ? (peerStatus.peer?.healthy_for_takeover ? t('peerTakeoverReady') : t('peerTakeoverNotReady')) : t('peerUnreachable')"
+          />
+          <StatusDot v-else-if="peerLoading" state="unknown" :label="t('peerStatusChecking')" />
+          <span style="font-weight: 600; font-size: 13px;">{{ overview.peer_hub.peer_name || overview.peer_hub.peer_url }}</span>
+          <span v-if="peerStatus?.peer" class="muted" style="font-size: 12.5px;">
+            {{ t('peerOnlineTunnelsFmt', { online: peerStatus.peer.online_tunnels, total: peerStatus.peer.total_tunnels }) }}
+            · {{ t('peerLatencyFmt', { ms: peerStatus.latency_ms }) }}
+            <template v-if="peerStatus.peer.hub_public_ip"> · {{ peerStatus.peer.hub_public_ip }}</template>
+          </span>
+          <span v-else-if="peerStatus?.error" class="muted" style="font-size: 12px; color: var(--danger-fg);">{{ peerStatus.error }}</span>
+          <div class="spacer"></div>
+          <button class="btn btn-secondary btn-sm" @click="emit('navigate', 'failover')">{{ t('peerManageBtn') }}</button>
         </div>
       </div>
 

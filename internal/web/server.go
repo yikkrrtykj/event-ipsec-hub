@@ -157,6 +157,14 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/v1/failover/failback", s.requireAdmin(s.handleFailoverFailback))
 	mux.HandleFunc("POST /api/v1/failover/set-role", s.requireAdmin(s.handleFailoverSetRole))
 
+	// Dual-Hub Peer Linking (Level 1 Status/Guard + Level 2 Smart Config Sync)
+	mux.HandleFunc("GET /api/v1/peer-hub", s.requireAuth(s.handleGetPeerHub))
+	mux.HandleFunc("PUT /api/v1/peer-hub", s.requireAdmin(s.handlePutPeerHub))
+	mux.HandleFunc("GET /api/v1/peer-hub/status", s.requireAuth(s.handleGetPeerHubStatus))
+	mux.HandleFunc("POST /api/v1/peer-hub/sync-profile", s.requireAdmin(s.handleSyncProfileToPeer))
+	mux.HandleFunc("GET /api/v1/peer-sync/status", s.requirePeerToken(s.handlePeerSyncStatus))
+	mux.HandleFunc("POST /api/v1/peer-sync/receive-profile", s.requirePeerToken(s.handlePeerSyncReceiveProfile))
+
 	// Alerts & Feishu
 	mux.HandleFunc("GET /api/v1/alerts/rules", s.requireAuth(s.handleListAlertRules))
 	mux.HandleFunc("PUT /api/v1/alerts/rules", s.requireAdmin(s.handleUpsertAlertRule))
@@ -550,6 +558,7 @@ func (s *Server) handleOverview(w http.ResponseWriter, r *http.Request, _ sessio
 	}
 	collectErr, _, _ := s.store.GetKV("collect_error")
 	collectErrTS, _, _ := s.store.GetKV("collect_error_ts_ms")
+	peerCfg, _ := s.loadPeerHubConfig()
 	writeJSONResp(w, http.StatusOK, map[string]any{
 		"active_profile":      active,
 		"profile_count":       len(profiles),
@@ -561,6 +570,11 @@ func (s *Server) handleOverview(w http.ResponseWriter, r *http.Request, _ sessio
 		"overall":             telemetry.SummarizeWindow(latestSamples, events),
 		"collect_error":       collectErr,
 		"collect_error_ts_ms": collectErrTS,
+		"peer_hub": map[string]any{
+			"enabled":   peerCfg.Enabled,
+			"peer_name": peerCfg.PeerName,
+			"peer_url":  peerCfg.PeerURL,
+		},
 	})
 }
 
@@ -1290,8 +1304,9 @@ func (s *Server) handleFailoverStatus(w http.ResponseWriter, _ *http.Request, _ 
 
 func (s *Server) handleFailoverSwitchBackup(w http.ResponseWriter, r *http.Request, sess sessionEntry) {
 	var req struct {
-		Reason    string `json:"reason"`
-		ApplyGate bool   `json:"apply_gate"`
+		Reason                string `json:"reason"`
+		ApplyGate             bool   `json:"apply_gate"`
+		ForceUnverifiedBackup bool   `json:"force_unverified_backup"`
 	}
 	_ = decodeJSONBody(r, &req)
 	ctrl, err := failover.NewController(s.cfg.FailoverStateFile, 3, 180)
@@ -1299,10 +1314,41 @@ func (s *Server) handleFailoverSwitchBackup(w http.ResponseWriter, r *http.Reque
 		writeJSONResp(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
 		return
 	}
+
+	var peerCheckPtr *PeerCheckResult
+	if peerCfg, perr := s.loadPeerHubConfig(); perr == nil &&
+		peerCfg.Enabled &&
+		strings.TrimSpace(peerCfg.PeerURL) != "" &&
+		strings.TrimSpace(peerCfg.SharedToken) != "" &&
+		ctrl.State.Mode != "BACKUP_LOCKED" &&
+		ctrl.State.HubRole != "backup" &&
+		!req.ForceUnverifiedBackup {
+		check := s.queryPeerStatus(r.Context(), peerCfg)
+		peerCheckPtr = &check
+		if !check.Reachable || check.Peer == nil || !check.Peer.HealthyForTakeover {
+			_ = s.store.RecordAudit(sess.Username, extractClientIP(r.RemoteAddr), "failover_switch_backup", "hub", "STOP", map[string]any{
+				"reason":     req.Reason,
+				"apply_gate": req.ApplyGate,
+				"peer_check": check,
+			})
+			writeJSONResp(w, http.StatusConflict, map[string]any{
+				"status":     "STOP",
+				"action":     "REJECT_PEER_NOT_READY",
+				"detail":     "Peer backup gateway is not ready for takeover; verify backup tunnels before locking primary.",
+				"peer_check": check,
+				"state":      ctrl.State,
+			})
+			return
+		}
+	}
+
 	out, err := ctrl.ManualSwitchToBackup(sess.Username, true, req.Reason, 0)
 	if err != nil {
 		writeJSONResp(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
 		return
+	}
+	if peerCheckPtr != nil {
+		out["peer_check"] = peerCheckPtr
 	}
 	if req.ApplyGate && s.agent != nil && out["action"] != "NOOP_ALREADY_BACKUP" {
 		var gate map[string]any

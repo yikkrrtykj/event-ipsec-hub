@@ -2,7 +2,7 @@
 import { onMounted, ref } from 'vue'
 import { api, fmtDateTime } from '../api'
 import { failoverEventLabel, failoverModeLabel, t } from '../i18n'
-import { toast } from '../toast'
+import { copyToClipboard, toast } from '../toast'
 import StatusDot from '../components/StatusDot.vue'
 
 const emit = defineEmits<{ (e: 'updated'): void }>()
@@ -15,8 +15,30 @@ const busy = ref(false)
 const confirmSwitchOpen = ref(false)
 const confirmForceFailbackOpen = ref(false)
 const confirmForceFailbackReason = ref<'hold' | 'unhealthy'>('hold')
+const peerNotReadyOpen = ref(false)
+const peerNotReadyCheck = ref<any>(null)
 const showHaGuide = ref(false)
 const errMsg = ref('')
+
+const peerConfig = ref<any>(null)
+const peerStatus = ref<any>(null)
+const peerStatusLoading = ref(false)
+const peerFormOpen = ref(false)
+const peerSaving = ref(false)
+const peerForm = ref({
+  enabled: false,
+  peer_name: '',
+  peer_url: '',
+  shared_token: '',
+  allow_insecure_tls: true,
+  pinned_cert_sha256: ''
+})
+
+const syncPSKs = ref(true)
+const syncApplyLive = ref(false)
+const syncBusy = ref(false)
+const syncResult = ref<any>(null)
+const syncErr = ref('')
 
 async function load() {
   errMsg.value = ''
@@ -26,32 +48,178 @@ async function load() {
   } catch (e: any) {
     errMsg.value = e.message
   }
+  await loadPeerConfig()
+}
+
+async function loadPeerConfig() {
+  try {
+    const cfg = await api('/api/v1/peer-hub')
+    peerConfig.value = cfg
+    peerForm.value = {
+      enabled: Boolean(cfg.enabled),
+      peer_name: cfg.peer_name || '',
+      peer_url: cfg.peer_url || '',
+      shared_token: '',
+      allow_insecure_tls: cfg.allow_insecure_tls !== false,
+      pinned_cert_sha256: cfg.pinned_cert_sha256 || ''
+    }
+    if (cfg.enabled) {
+      await loadPeerStatus()
+    } else {
+      peerStatus.value = null
+    }
+  } catch {
+    // ignore if unavailable
+  }
+}
+
+async function loadPeerStatus() {
+  peerStatusLoading.value = true
+  try {
+    peerStatus.value = await api('/api/v1/peer-hub/status')
+  } catch (e: any) {
+    peerStatus.value = { enabled: true, reachable: false, error: e.message }
+  } finally {
+    peerStatusLoading.value = false
+  }
+}
+
+function generatePairingToken() {
+  const bytes = new Uint8Array(32)
+  window.crypto.getRandomValues(bytes)
+  peerForm.value.shared_token = Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('')
+  toast.success(t('msgTokenGenerated'))
+}
+
+async function copyPairingToken() {
+  if (!peerForm.value.shared_token) return
+  if (await copyToClipboard(peerForm.value.shared_token)) {
+    toast.success(t('btnCopied'))
+  }
+}
+
+function pinObservedCert() {
+  if (peerStatus.value?.peer_cert_sha256) {
+    peerForm.value.pinned_cert_sha256 = peerStatus.value.peer_cert_sha256
+  }
+}
+
+async function savePeerConfig() {
+  peerSaving.value = true
+  errMsg.value = ''
+  try {
+    const cfg = await api('/api/v1/peer-hub', {
+      method: 'PUT',
+      body: JSON.stringify({
+        enabled: peerForm.value.enabled,
+        peer_name: peerForm.value.peer_name,
+        peer_url: peerForm.value.peer_url,
+        shared_token: peerForm.value.shared_token,
+        keep_token: Boolean(peerConfig.value?.has_token && !peerForm.value.shared_token),
+        allow_insecure_tls: peerForm.value.allow_insecure_tls,
+        pinned_cert_sha256: peerForm.value.pinned_cert_sha256
+      })
+    })
+    peerConfig.value = cfg
+    peerForm.value.shared_token = ''
+    emit('updated')
+    if (cfg.enabled) {
+      await loadPeerStatus()
+      if (peerStatus.value?.reachable) {
+        toast.success(t('msgPeerSavedOnline'))
+        peerFormOpen.value = false
+      } else {
+        toast.error(t('msgPeerSavedWarn', { err: peerStatus.value?.error || t('peerUnreachable') }))
+      }
+    } else {
+      peerStatus.value = null
+      toast.success(t('btnDone'))
+      peerFormOpen.value = false
+    }
+  } catch (e: any) {
+    errMsg.value = e.message
+    toast.error(e.message)
+  } finally {
+    peerSaving.value = false
+  }
+}
+
+async function runSyncToPeer() {
+  syncBusy.value = true
+  syncErr.value = ''
+  syncResult.value = null
+  try {
+    const res = await api('/api/v1/peer-hub/sync-profile', {
+      method: 'POST',
+      body: JSON.stringify({
+        sync_psks: syncPSKs.value,
+        apply_live: syncApplyLive.value
+      })
+    })
+    syncResult.value = res
+    toast.success(
+      t('msgPeerSyncSuccess', {
+        sites: res.summary?.sites_synced ?? 0,
+        ip: res.summary?.preserved_hub_ip || '-',
+        psks: res.psks_synced ?? 0
+      })
+    )
+    await loadPeerStatus()
+  } catch (e: any) {
+    syncErr.value = e.message
+    toast.error(e.message)
+  } finally {
+    syncBusy.value = false
+  }
 }
 
 function requestSwitchBackup() {
   if (busy.value || state.value?.mode === 'BACKUP_LOCKED') return
   confirmForceFailbackOpen.value = false
+  peerNotReadyOpen.value = false
   confirmSwitchOpen.value = true
 }
 
-async function switchBackup() {
+async function switchBackup(forceUnverified = false) {
   confirmSwitchOpen.value = false
+  peerNotReadyOpen.value = false
   busy.value = true
   errMsg.value = ''
   try {
     const res = await api('/api/v1/failover/switch-backup', {
       method: 'POST',
-      body: JSON.stringify({ reason: reason.value, apply_gate: applyGate.value })
+      body: JSON.stringify({
+        reason: reason.value,
+        apply_gate: applyGate.value,
+        force_unverified_backup: forceUnverified
+      })
     })
     state.value = res.state
     toast.success(t('msgSwitchedBackup'))
     emit('updated')
   } catch (e: any) {
-    const msg = e.action === 'REJECT_UNHEALTHY_BACKUP' ? t('errSwitchBackupUnhealthy') : e.message
-    errMsg.value = msg
-    toast.error(msg)
+    if (e.action === 'REJECT_PEER_NOT_READY') {
+      peerNotReadyCheck.value = e.payload?.peer_check || peerStatus.value
+      peerNotReadyOpen.value = true
+      if (e.payload?.peer_check) {
+        peerStatus.value = e.payload.peer_check
+      }
+    } else {
+      const msg = e.action === 'REJECT_UNHEALTHY_BACKUP' ? t('errSwitchBackupUnhealthy') : e.message
+      errMsg.value = msg
+      toast.error(msg)
+    }
   } finally {
     busy.value = false
+  }
+}
+
+async function recheckAndRetrySwitch() {
+  await loadPeerStatus()
+  if (peerStatus.value?.reachable && peerStatus.value?.peer?.healthy_for_takeover) {
+    await switchBackup(false)
+  } else {
+    peerNotReadyCheck.value = peerStatus.value
   }
 }
 
@@ -135,7 +303,7 @@ onMounted(load)
     <div class="page-header">
       <h2 class="page-title">{{ t('navFailover') }}</h2>
     </div>
-    <div class="alert-banner alert-unknown" style="font-size: 12.5px; line-height: 1.55;">
+    <div v-if="!peerConfig?.enabled" class="alert-banner alert-unknown" style="font-size: 12.5px; line-height: 1.55;">
       {{ t('failoverSingleNodeTip') }}
     </div>
     <div v-if="errMsg" class="alert-banner alert-critical">{{ errMsg }}</div>
@@ -181,6 +349,155 @@ onMounted(load)
     </div>
 
     <div class="card">
+      <div class="row" style="margin-bottom: 10px; gap: 10px;">
+        <h3 style="margin: 0;">{{ t('peerCardTitle') }}</h3>
+        <template v-if="peerConfig?.enabled">
+          <StatusDot
+            v-if="peerStatus"
+            :state="peerStatus.reachable && peerStatus.peer?.healthy_for_takeover ? 'ok' : peerStatus.reachable ? 'warn' : 'critical'"
+            :label="peerStatus.reachable ? (peerStatus.peer?.healthy_for_takeover ? t('peerTakeoverReady') : t('peerTakeoverNotReady')) : t('peerStatusOffline')"
+          />
+          <StatusDot v-else-if="peerStatusLoading" state="unknown" :label="t('peerStatusChecking')" />
+        </template>
+        <span v-else class="pill pill-unknown">{{ t('peerStatusNotConfigured') }}</span>
+        <div class="spacer"></div>
+        <button v-if="peerConfig?.enabled" class="btn btn-secondary btn-sm" :disabled="peerStatusLoading" @click="loadPeerStatus">
+          {{ t('btnRefreshPeer') }}
+        </button>
+        <button class="btn btn-secondary btn-sm" @click="peerFormOpen = !peerFormOpen">
+          {{ peerFormOpen ? t('btnHidePeerSetup') : t('btnOpenPeerSetup') }}
+        </button>
+      </div>
+
+      <div v-if="peerConfig?.enabled" style="font-size: 13px; margin-bottom: 10px;">
+        <div class="row" style="gap: 10px; flex-wrap: wrap;">
+          <strong>{{ peerConfig.peer_name || peerConfig.peer_url }}</strong>
+          <span class="code-chip">{{ peerConfig.peer_url }}</span>
+          <template v-if="peerStatus?.peer">
+            <span class="pill" :class="peerStatus.peer.healthy_for_takeover ? 'pill-ok' : 'pill-warn'">
+              {{ t('peerOnlineTunnelsFmt', { online: peerStatus.peer.online_tunnels, total: peerStatus.peer.total_tunnels }) }}
+            </span>
+            <span class="muted">{{ t('peerLatencyFmt', { ms: peerStatus.latency_ms }) }}</span>
+            <span class="muted">{{ t('peerProfileFmt', { id: peerStatus.peer.active_profile_id || '-' }) }}</span>
+            <span v-if="peerStatus.peer.hub_public_ip" class="code-chip">{{ peerStatus.peer.hub_public_ip }}</span>
+          </template>
+          <span v-else-if="peerStatus?.error" style="color: var(--danger-fg); font-size: 12.5px;">
+            {{ peerStatus.error }}
+          </span>
+        </div>
+
+        <!-- Smart Primary -> Backup Sync Controls -->
+        <div
+          v-if="state?.hub_role !== 'backup'"
+          style="margin-top: 12px; padding-top: 12px; border-top: 1px solid var(--border);"
+        >
+          <div style="font-weight: 600; font-size: 13px; margin-bottom: 4px;">{{ t('peerSyncTitle') }}</div>
+          <div class="muted" style="font-size: 12px; margin-bottom: 10px;">{{ t('peerSyncHint') }}</div>
+          <div class="row" style="gap: 14px; flex-wrap: wrap;">
+            <label style="display: flex; align-items: center; gap: 6px; cursor: pointer; font-size: 12.5px;">
+              <input type="checkbox" v-model="syncPSKs" />
+              <span>{{ t('peerSyncPskCb') }}</span>
+            </label>
+            <label style="display: flex; align-items: center; gap: 6px; cursor: pointer; font-size: 12.5px;">
+              <input type="checkbox" v-model="syncApplyLive" />
+              <span>{{ t('peerSyncApplyCb') }}</span>
+            </label>
+            <div class="spacer"></div>
+            <button class="btn btn-primary btn-sm" :disabled="syncBusy" @click="runSyncToPeer">
+              {{ syncBusy ? t('peerSyncing') : t('btnSyncToPeer') }}
+            </button>
+          </div>
+          <div v-if="syncErr" class="alert-banner alert-critical" style="margin-top: 10px; margin-bottom: 0; font-size: 12.5px;">
+            {{ syncErr }}
+          </div>
+          <div v-if="syncResult" class="alert-banner alert-ok" style="margin-top: 10px; margin-bottom: 0; font-size: 12.5px;">
+            <div>
+              <strong>
+                {{ t('msgPeerSyncSuccess', { sites: syncResult.summary?.sites_synced ?? 0, ip: syncResult.summary?.preserved_hub_ip || '-', psks: syncResult.psks_synced ?? 0 }) }}
+              </strong>
+              · {{ syncResult.applied_live ? t('peerSyncAppliedTag') : t('peerSyncDraftTag') }}
+            </div>
+            <div v-if="syncResult.warnings?.length" style="margin-top: 6px; font-size: 12px;">
+              <div v-for="(w, idx) in syncResult.warnings" :key="idx">• {{ w }}</div>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <div v-if="peerFormOpen" style="margin-top: 12px; padding-top: 12px; border-top: 1px solid var(--border);">
+        <label style="display: flex; align-items: center; gap: 8px; cursor: pointer; margin-bottom: 12px; font-weight: 500;">
+          <input type="checkbox" v-model="peerForm.enabled" />
+          <span>{{ t('peerEnableCb') }}</span>
+        </label>
+
+        <div class="grid-2">
+          <div class="field">
+            <label>{{ t('peerNameLabel') }}</label>
+            <input v-model="peerForm.peer_name" class="input" :placeholder="t('peerNamePh')" />
+          </div>
+          <div class="field">
+            <label>{{ t('peerUrlLabel') }}</label>
+            <input v-model="peerForm.peer_url" class="input" :placeholder="t('peerUrlPh')" />
+          </div>
+        </div>
+
+        <div class="field">
+          <label>{{ t('peerTokenLabel') }}</label>
+          <div class="row" style="gap: 8px;">
+            <input
+              v-model="peerForm.shared_token"
+              class="input"
+              style="flex: 1; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 12px;"
+              :placeholder="peerConfig?.has_token ? t('peerTokenPhKeep') : t('peerTokenPhNew')"
+            />
+            <button type="button" class="btn btn-secondary btn-sm" @click="generatePairingToken">{{ t('btnGenToken') }}</button>
+            <button v-if="peerForm.shared_token" type="button" class="btn btn-secondary btn-sm" @click="copyPairingToken">{{ t('btnCopyToken') }}</button>
+          </div>
+        </div>
+
+        <label style="display: flex; align-items: center; gap: 8px; cursor: pointer; margin-bottom: 10px; font-size: 12.5px;">
+          <input type="checkbox" v-model="peerForm.allow_insecure_tls" />
+          <span>{{ t('peerAllowInsecureCb') }}</span>
+        </label>
+
+        <div class="field">
+          <label>{{ t('peerPinnedLabel') }}</label>
+          <div class="row" style="gap: 8px;">
+            <input
+              v-model="peerForm.pinned_cert_sha256"
+              class="input"
+              style="flex: 1; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 12px;"
+              :placeholder="t('peerPinnedPh')"
+            />
+            <button
+              v-if="peerStatus?.peer_cert_sha256 && peerStatus.peer_cert_sha256 !== peerForm.pinned_cert_sha256"
+              type="button"
+              class="btn btn-secondary btn-sm"
+              @click="pinObservedCert"
+            >{{ t('btnPinObservedCert') }}</button>
+          </div>
+          <div v-if="peerConfig?.local_cert_sha256" class="muted" style="font-size: 11.5px; margin-top: 6px;">
+            {{ t('peerLocalCertLabel') }}
+            <span
+              class="code-chip"
+              style="cursor: pointer;"
+              :title="t('clickToCopy')"
+              @click="copyToClipboard(peerConfig.local_cert_sha256).then(() => toast.success(t('btnCopied')))"
+            >{{ peerConfig.local_cert_sha256 }}</span>
+          </div>
+        </div>
+
+        <div class="muted" style="font-size: 12px; margin-bottom: 12px;">{{ t('peerAllowlistTip') }}</div>
+
+        <div class="row" style="gap: 8px;">
+          <button class="btn btn-primary btn-sm" :disabled="peerSaving" @click="savePeerConfig">
+            {{ t('btnSaveAndTestPeer') }}
+          </button>
+        </div>
+      </div>
+    </div>
+
+    <div class="card">
       <h3>{{ t('switchOps') }}</h3>
       <div class="row" style="margin-bottom: 14px; align-items: flex-end; gap: 14px;">
         <div class="field" style="margin-bottom: 0; width: 240px;">
@@ -220,8 +537,25 @@ onMounted(load)
           {{ applyGate ? t('confirmSwitchGateWarn') : t('confirmSwitchSoftWarn') }}
         </div>
         <div class="row" style="gap: 8px;">
-          <button class="btn btn-danger-solid btn-sm" :disabled="busy" @click="switchBackup">{{ t('btnConfirmSwitch') }}</button>
+          <button class="btn btn-danger-solid btn-sm" :disabled="busy" @click="switchBackup()">{{ t('btnConfirmSwitch') }}</button>
           <button class="btn btn-secondary btn-sm" :disabled="busy" @click="confirmSwitchOpen = false">{{ t('btnCancel') }}</button>
+        </div>
+      </div>
+
+      <div v-if="peerNotReadyOpen" class="alert-banner alert-critical" style="margin-top: 14px; margin-bottom: 0;">
+        <div style="font-weight: 600; margin-bottom: 4px;">{{ t('confirmPeerNotReadyTitle') }}</div>
+        <div style="font-size: 12.5px; margin-bottom: 10px;">
+          <template v-if="!peerNotReadyCheck?.reachable">
+            {{ t('confirmPeerNotReadyOffline', { err: peerNotReadyCheck?.error || t('peerUnreachable') }) }}
+          </template>
+          <template v-else>
+            {{ t('confirmPeerNotReadyTunnels', { online: peerNotReadyCheck?.peer?.online_tunnels ?? 0, total: peerNotReadyCheck?.peer?.total_tunnels ?? 0 }) }}
+          </template>
+        </div>
+        <div class="row" style="gap: 8px; flex-wrap: wrap;">
+          <button class="btn btn-secondary btn-sm" :disabled="busy || peerStatusLoading" @click="recheckAndRetrySwitch">{{ t('btnRefreshAndRetryPeer') }}</button>
+          <button class="btn btn-danger-solid btn-sm" :disabled="busy" @click="switchBackup(true)">{{ t('btnForceSwitchUnverified') }}</button>
+          <button class="btn btn-secondary btn-sm" :disabled="busy" @click="peerNotReadyOpen = false">{{ t('btnCancel') }}</button>
         </div>
       </div>
 
