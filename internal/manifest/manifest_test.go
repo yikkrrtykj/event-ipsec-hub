@@ -221,10 +221,24 @@ backup:
 		"proposals = aes256-sha256-modp2048",
 		"reauth_time = 86400s",
 		"encap = no",
+		"unique = replace",
 		"life_bytes = 4194304000",
 	} {
 		if !strings.Contains(swan, want) {
 			t.Fatalf("expected %q in IKEv1 swanctl.conf:\n%s", want, swan)
 		}
+	}
+	connCfg := ConnectionSettings(m.Links[0])
+	if connCfg["unique"] != "replace" {
+		t.Fatalf("expected IKEv1 ConnectionSettings unique=replace, got %v", connCfg["unique"])
+	}
+	two := 2
+	p.Security.IKEVersion = &two
+	m2, err := BuildManifest(p)
+	if err != nil {
+		t.Fatalf("build IKEv2 manifest: %v", err)
+	}
+	if _, hasUnique := ConnectionSettings(m2.Links[0])["unique"]; hasUnique {
+		t.Fatal("expected IKEv2 ConnectionSettings not to set unique")
 	}
 }

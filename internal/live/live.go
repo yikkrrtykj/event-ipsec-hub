@@ -451,16 +451,25 @@ func DrainLinks(h host.Runner, m *manifest.DeploymentManifest, pid int, liveSnap
 			if err != nil {
 				return nil, err
 			}
-			req := vici.NewMessage()
-			_ = req.Set("ike-id", strconv.FormatUint(ike.UniqueID, 10))
-			_ = req.Set("force", "yes")
-			_ = req.Set("timeout", "2500")
-			_ = req.Set("loglevel", "0")
-			ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
-			reply, callErr := sess.Call(ctx, "terminate", req)
-			cancel()
+			matchedAny := false
+			var callErr error
+			for _, uid := range ike.AllUniqueIDs() {
+				req := vici.NewMessage()
+				_ = req.Set("ike-id", strconv.FormatUint(uid, 10))
+				_ = req.Set("force", "yes")
+				_ = req.Set("timeout", "2500")
+				_ = req.Set("loglevel", "0")
+				ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+				reply, err := sess.Call(ctx, "terminate", req)
+				cancel()
+				if err != nil {
+					callErr = err
+				} else if fmt.Sprint(reply.Get("matches")) == "1" {
+					matchedAny = true
+				}
+			}
 			_ = sess.Close()
-			if callErr == nil && fmt.Sprint(reply.Get("matches")) != "1" {
+			if callErr == nil && !matchedAny {
 				refreshed, rerr := sa.Inventory(h, m, pid, 4, 200*time.Millisecond)
 				if rerr != nil || !sameNamesSlice(refreshed, remaining) || rechecks >= maxRechecks {
 					return nil, secureio.StopWithReason("SA_TRANSITION", "The verified termination target changed.")

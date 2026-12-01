@@ -300,13 +300,73 @@ func TestParseVICIAndCorrelateIKEv1RekeyedChildCoexistence(t *testing.T) {
 		t.Fatal("expected Correlate failure when unknown SPI is present")
 	}
 
-	// Two INSTALLED children for the same child name must fail as transition.
+	// In IKEv1, parallel Quick Mode INSTALLED children merge cleanly (winner #9, #8 in RetiredStates, summed counts).
 	ev[ob1.Name()].(map[string]any)["child-sas"] = map[string]any{
-		ob1.Child() + "-8": mkChild("8", "INSTALLED", "c28446e2", "74d2bd41", 0, 0),
+		ob1.Child() + "-8": mkChild("8", "INSTALLED", "c28446e2", "74d2bd41", 30, 60),
 		ob1.Child() + "-9": mkChild("9", "INSTALLED", "c56c12cf", "78d2bd41", 120, 240),
 	}
-	if _, err := ParseVICI([]map[string]any{ev}, m); err == nil || !strings.Contains(err.Error(), "Multiple CHILD generations") {
-		t.Fatalf("expected duplicate INSTALLED children to fail, got %v", err)
+	snapMerged, err := ParseVICI([]map[string]any{ev}, m)
+	if err != nil {
+		t.Fatalf("expected IKEv1 parallel INSTALLED children to merge cleanly, got: %v", err)
+	}
+	mergedIKE := snapMerged.Get(ob1.Name())
+	if mergedIKE == nil || mergedIKE.Child == nil || mergedIKE.Child.UniqueID != 9 || mergedIKE.Child.Counts != [4]uint64{150, 300, 6, 8} || len(mergedIKE.RetiredStates) != 2 {
+		t.Fatalf("unexpected merged parallel IKEv1 child result: %+v", mergedIKE)
+	}
+	if err := Correlate(snapMerged, m, []State{stOldIn, stOldOut, stActiveIn, stActiveOut}, policies); err != nil {
+		t.Fatalf("expected Correlate to pass with 4 states for merged IKEv1 parallel children: %v", err)
+	}
+
+	// IKEv2 must STILL reject duplicate INSTALLED children and duplicate IKE SAs.
+	two := 2
+	p.Security.IKEVersion = &two
+	mV2, err := manifest.BuildManifest(p)
+	if err != nil {
+		t.Fatalf("BuildManifest v2: %v", err)
+	}
+	var ob1V2 manifest.Link
+	for _, l := range mV2.Links {
+		if l.SiteID == "ob-venue-1" {
+			ob1V2 = l
+			break
+		}
+	}
+	evV2 := map[string]any{
+		ob1V2.Name(): map[string]any{
+			"version":       "2",
+			"uniqueid":      "75",
+			"state":         "ESTABLISHED",
+			"local-host":    ob1V2.Source,
+			"remote-host":   ob1V2.Peer,
+			"local-id":      ob1V2.LocalID,
+			"remote-id":     ob1V2.RemoteID,
+			"initiator-spi": "c8fdadcd5bd41b7e",
+			"responder-spi": "251f20287b673e4d",
+			"encr-alg":      "AES_CBC",
+			"encr-keysize":  "256",
+			"integ-alg":     "HMAC_SHA2_256_128",
+			"prf-alg":       "PRF_HMAC_SHA2_256",
+			"dh-group":      "MODP_2048",
+			"child-sas": map[string]any{
+				ob1V2.Child() + "-8": mkChild("8", "INSTALLED", "c28446e2", "74d2bd41", 0, 0),
+				ob1V2.Child() + "-9": mkChild("9", "INSTALLED", "c56c12cf", "78d2bd41", 120, 240),
+			},
+		},
+	}
+	if _, err := ParseVICI([]map[string]any{evV2}, mV2); err == nil || !strings.Contains(err.Error(), "Multiple CHILD generations") {
+		t.Fatalf("expected IKEv2 duplicate INSTALLED children to fail, got %v", err)
+	}
+	evV2[ob1V2.Name()].(map[string]any)["child-sas"] = map[string]any{
+		ob1V2.Child() + "-9": mkChild("9", "INSTALLED", "c56c12cf", "78d2bd41", 120, 240),
+	}
+	if _, err := ParseVICI([]map[string]any{evV2, evV2}, mV2); err == nil || !strings.Contains(err.Error(), "Multiple IKE generations") {
+		t.Fatalf("expected IKEv2 duplicate IKE SAs to fail, got %v", err)
+	}
+	oneBack := 1
+	p.Security.IKEVersion = &oneBack
+	ev[ob1.Name()].(map[string]any)["child-sas"] = map[string]any{
+		ob1.Child() + "-8": mkChild("8", "REKEYED", "c28446e2", "74d2bd41", 0, 0),
+		ob1.Child() + "-9": mkChild("9", "INSTALLED", "c56c12cf", "78d2bd41", 120, 240),
 	}
 
 	// Transient REKEYING state must trigger transition retry.
@@ -328,5 +388,153 @@ func TestParseVICIAndCorrelateIKEv1RekeyedChildCoexistence(t *testing.T) {
 	}
 	if _, err := ParseVICI([]map[string]any{ev}, m); err == nil || !strings.Contains(err.Error(), "CHILD selector") {
 		t.Fatalf("expected tampered selector on REKEYED child to fail, got %v", err)
+	}
+}
+
+func TestParseVICIAndCorrelateIKEv1MultiIKEGenerations(t *testing.T) {
+	p, err := profile.LoadProfile(filepath.Join("..", "..", "config", "esports-multi-ob-hillstone.example.yaml"))
+	if err != nil {
+		t.Fatalf("load profile: %v", err)
+	}
+	one := 1
+	p.Security.IKEVersion = &one
+	m, err := manifest.BuildManifest(p)
+	if err != nil {
+		t.Fatalf("BuildManifest: %v", err)
+	}
+
+	var ob1 manifest.Link
+	for _, l := range m.Links {
+		if l.SiteID == "ob-venue-1" {
+			ob1 = l
+			break
+		}
+	}
+
+	mkChild := func(uid, state, spiIn, spiOut string, bytesIn, bytesOut uint64) map[string]any {
+		return map[string]any{
+			"name":         ob1.Child(),
+			"uniqueid":     uid,
+			"reqid":        "1",
+			"state":        state,
+			"protocol":     "ESP",
+			"mode":         "TUNNEL",
+			"spi-in":       spiIn,
+			"spi-out":      spiOut,
+			"if-id-in":     fmt.Sprintf("%08x", ob1.IfID),
+			"if-id-out":    fmt.Sprintf("%08x", ob1.IfID),
+			"local-ts":     []string{"0.0.0.0/0"},
+			"remote-ts":    []string{"0.0.0.0/0"},
+			"encr-alg":     "AES_CBC",
+			"encr-keysize": "256",
+			"integ-alg":    "HMAC_SHA2_256_128",
+			"dh-group":     "MODP_2048",
+			"bytes-in":     fmt.Sprintf("%d", bytesIn),
+			"bytes-out":    fmt.Sprintf("%d", bytesOut),
+			"packets-in":   "1",
+			"packets-out":  "2",
+		}
+	}
+	mkIKE := func(uid, state string, children map[string]any) map[string]any {
+		return map[string]any{
+			ob1.Name(): map[string]any{
+				"version":       "1",
+				"uniqueid":      uid,
+				"state":         state,
+				"local-host":    ob1.Source,
+				"remote-host":   ob1.Peer,
+				"local-id":      ob1.LocalID,
+				"remote-id":     ob1.RemoteID,
+				"initiator-spi": "c8fdadcd5bd41b7e",
+				"responder-spi": "251f20287b673e4d",
+				"encr-alg":      "AES_CBC",
+				"encr-keysize":  "256",
+				"integ-alg":     "HMAC_SHA2_256_128",
+				"dh-group":      "MODP_2048",
+				"child-sas":     children,
+			},
+		}
+	}
+
+	// Case 1: Two ESTABLISHED IKEv1 SAs (#75 with #8 REKEYED + #9 INSTALLED, #76 with #10 INSTALLED).
+	ev75 := mkIKE("75", "ESTABLISHED", map[string]any{
+		ob1.Child() + "-8": mkChild("8", "REKEYED", "c28446e2", "74d2bd41", 0, 0),
+		ob1.Child() + "-9": mkChild("9", "INSTALLED", "c56c12cf", "78d2bd41", 100, 200),
+	})
+	ev76 := mkIKE("76", "ESTABLISHED", map[string]any{
+		ob1.Child() + "-10": mkChild("10", "INSTALLED", "d1111111", "81111111", 50, 80),
+	})
+
+	snap, err := ParseVICI([]map[string]any{ev75, ev76}, m)
+	if err != nil {
+		t.Fatalf("expected multi-generation IKEv1 ParseVICI to pass, got: %v", err)
+	}
+	ike := snap.Get(ob1.Name())
+	if ike == nil || ike.UniqueID != 76 || ike.Child == nil || ike.Child.UniqueID != 10 {
+		t.Fatalf("expected primary IKE #76 / CHILD #10, got %+v", ike)
+	}
+	if len(ike.AllUniqueIDs()) != 2 || ike.AllUniqueIDs()[0] != 76 || ike.AllUniqueIDs()[1] != 75 {
+		t.Fatalf("unexpected AllUniqueIDs: %v", ike.AllUniqueIDs())
+	}
+	if ike.Child.Counts != [4]uint64{150, 280, 2, 4} {
+		t.Fatalf("expected summed counters [150 280 2 4], got %v", ike.Child.Counts)
+	}
+	if len(ike.RetiredStates) != 4 {
+		t.Fatalf("expected 4 retired XFRM states (#8 + #9), got %d", len(ike.RetiredStates))
+	}
+
+	st10In := State{ob1.Peer, ob1.Source, 0xd1111111, 1, ob1.IfID}
+	st10Out := State{ob1.Source, ob1.Peer, 0x81111111, 1, ob1.IfID}
+	st9In := State{ob1.Peer, ob1.Source, 0xc56c12cf, 1, ob1.IfID}
+	st9Out := State{ob1.Source, ob1.Peer, 0x78d2bd41, 1, ob1.IfID}
+	st8In := State{ob1.Peer, ob1.Source, 0xc28446e2, 1, ob1.IfID}
+	st8Out := State{ob1.Source, ob1.Peer, 0x74d2bd41, 1, ob1.IfID}
+	spiIn, spiOut := st10In.SPI, st10Out.SPI
+	policies := []PolicyEntry{
+		{Policy{"0.0.0.0/0", "0.0.0.0/0", "out", ob1.Source, ob1.Peer, 1, ob1.IfID}, &spiOut},
+		{Policy{"0.0.0.0/0", "0.0.0.0/0", "in", ob1.Peer, ob1.Source, 1, ob1.IfID}, &spiIn},
+		{Policy{"0.0.0.0/0", "0.0.0.0/0", "fwd", ob1.Peer, ob1.Source, 1, ob1.IfID}, &spiIn},
+	}
+
+	for _, states := range [][]State{
+		{st8In, st8Out, st9In, st9Out, st10In, st10Out},
+		{st9In, st9Out, st10In, st10Out},
+		{st10In, st10Out},
+	} {
+		if err := Correlate(snap, m, states, policies); err != nil {
+			t.Fatalf("expected Correlate to pass for %d states, got: %v", len(states), err)
+		}
+	}
+	if err := Correlate(snap, m, []State{st9In, st9Out, st10In}, policies); err == nil {
+		t.Fatal("expected Correlate failure when primary active SPI is missing")
+	}
+	if err := Correlate(snap, m, []State{st10In, st10Out, {ob1.Source, ob1.Peer, 0xdeadbeef, 1, ob1.IfID}}, policies); err == nil {
+		t.Fatal("expected Correlate failure when unknown SPI is present")
+	}
+
+	// Case 2: One ESTABLISHED IKEv1 SA (#75 with #9) + one CONNECTING IKEv1 SA (#77) -> succeeds with #75 primary.
+	ev75Simple := mkIKE("75", "ESTABLISHED", map[string]any{
+		ob1.Child() + "-9": mkChild("9", "INSTALLED", "c56c12cf", "78d2bd41", 100, 200),
+	})
+	ev77Conn := mkIKE("77", "CONNECTING", nil)
+	snapConn, err := ParseVICI([]map[string]any{ev75Simple, ev77Conn}, m)
+	if err != nil {
+		t.Fatalf("expected ESTABLISHED + CONNECTING IKEv1 coexistence to pass, got: %v", err)
+	}
+	ikeConn := snapConn.Get(ob1.Name())
+	if ikeConn.UniqueID != 75 || len(ikeConn.AllUniqueIDs()) != 2 || ikeConn.AllUniqueIDs()[1] != 77 {
+		t.Fatalf("unexpected ESTABLISHED+CONNECTING merge result: %+v", ikeConn)
+	}
+
+	// Case 3: Only CONNECTING IKEv1 SA -> must still fail with transition.
+	if _, err := ParseVICI([]map[string]any{ev77Conn}, m); err == nil || !strings.Contains(err.Error(), "established state") {
+		t.Fatalf("expected solitary CONNECTING IKEv1 SA to fail transition, got %v", err)
+	}
+
+	// Case 4: One ESTABLISHED + one wrong-proposal IKEv1 SA -> must fail UNOWNED_SA immediately.
+	evBad := mkIKE("78", "ESTABLISHED", nil)
+	evBad[ob1.Name()].(map[string]any)["dh-group"] = "MODP_1024"
+	if _, err := ParseVICI([]map[string]any{ev75Simple, evBad}, m); err == nil || !strings.Contains(err.Error(), "differs from the active manifest") {
+		t.Fatalf("expected unowned secondary IKEv1 SA to be rejected, got %v", err)
 	}
 }

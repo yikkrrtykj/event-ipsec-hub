@@ -187,12 +187,23 @@ type NamedChild struct {
 }
 
 type Ike struct {
-	Name          string
-	UniqueID      uint64
-	Cookies       [2]uint64
-	Child         *Child
-	Children      []NamedChild
-	RetiredStates []State
+	Name           string
+	UniqueID       uint64
+	ExtraUniqueIDs []uint64
+	Cookies        [2]uint64
+	Child          *Child
+	Children       []NamedChild
+	RetiredStates  []State
+}
+
+// AllUniqueIDs returns the primary IKE SA uniqueid followed by any extra IKEv1 generation uniqueids.
+func (i Ike) AllUniqueIDs() []uint64 {
+	var ids []uint64
+	if i.UniqueID > 0 {
+		ids = append(ids, i.UniqueID)
+	}
+	ids = append(ids, i.ExtraUniqueIDs...)
+	return ids
 }
 
 func (i Ike) ChildMap() map[string]Child {
@@ -206,6 +217,14 @@ func (i Ike) ChildMap() map[string]Child {
 func (i Ike) EqualIdentity(other Ike) bool {
 	if i.Name != other.Name || i.UniqueID != other.UniqueID || i.Cookies != other.Cookies {
 		return false
+	}
+	if len(i.ExtraUniqueIDs) != len(other.ExtraUniqueIDs) {
+		return false
+	}
+	for idx := range i.ExtraUniqueIDs {
+		if i.ExtraUniqueIDs[idx] != other.ExtraUniqueIDs[idx] {
+			return false
+		}
 	}
 	if (i.Child == nil) != (other.Child == nil) {
 		return false
@@ -284,6 +303,145 @@ func sameStringSet(a, b []string) bool {
 	return len(am) == len(b)
 }
 
+func expectedChildMap(link manifest.Link) ([]manifest.ChildSpec, map[string]manifest.ChildSpec) {
+	specs := link.ChildSpecs()
+	m := make(map[string]manifest.ChildSpec, len(specs))
+	for _, sp := range specs {
+		m[sp.Name] = sp
+	}
+	return specs, m
+}
+
+func validateChildEntry(info map[string]any, link manifest.Link, expectedChildren map[string]manifest.ChildSpec) error {
+	cName := strVal(info["name"])
+	exp, ok := expectedChildren[cName]
+	if !ok || strVal(info["protocol"]) != "ESP" || strVal(info["mode"]) != "TUNNEL" {
+		return unowned("CHILD selector, interface, mode or proposal differs from the manifest.")
+	}
+	ifIn, err1 := positiveUint(strVal(info["if-id-in"]), 16)
+	ifOut, err2 := positiveUint(strVal(info["if-id-out"]), 16)
+	if err1 != nil || err2 != nil || uint32(ifIn) != link.IfID || uint32(ifOut) != link.IfID {
+		return unowned("CHILD selector, interface, mode or proposal differs from the manifest.")
+	}
+	allowWild := link.SelectorMode == "route_based"
+	var localTS, remoteTS []string
+	for _, s := range strSlice(info["local-ts"]) {
+		c, err := parseCIDR(s, allowWild)
+		if err != nil {
+			return unowned("CHILD selector, interface, mode or proposal differs from the manifest.")
+		}
+		localTS = append(localTS, c)
+	}
+	for _, s := range strSlice(info["remote-ts"]) {
+		c, err := parseCIDR(s, allowWild)
+		if err != nil {
+			return unowned("CHILD selector, interface, mode or proposal differs from the manifest.")
+		}
+		remoteTS = append(remoteTS, c)
+	}
+	if !sameStringSet(localTS, exp.LocalTS) || !sameStringSet(remoteTS, exp.RemoteTS) {
+		return unowned("CHILD selector, interface, mode or proposal differs from the manifest.")
+	}
+	for k := range info {
+		if strings.HasPrefix(k, "mark-") || strings.HasPrefix(k, "cpi-") {
+			return unowned("CHILD selector, interface, mode or proposal differs from the manifest.")
+		}
+	}
+	if !MatchProposal(info, link.ESPProposal, false) {
+		return unowned("CHILD selector, interface, mode or proposal differs from the manifest.")
+	}
+	return nil
+}
+
+func extractChildSPIStates(info map[string]any, link manifest.Link) []State {
+	reqID, err := positiveUint(strVal(info["reqid"]), 10)
+	if err != nil {
+		return nil
+	}
+	var out []State
+	if spiIn, err := positiveUint(strVal(info["spi-in"]), 16); err == nil {
+		out = append(out, State{Source: link.Peer, Destination: link.Source, SPI: uint32(spiIn), ReqID: uint32(reqID), IfID: link.IfID})
+	}
+	if spiOut, err := positiveUint(strVal(info["spi-out"]), 16); err == nil {
+		out = append(out, State{Source: link.Source, Destination: link.Peer, SPI: uint32(spiOut), ReqID: uint32(reqID), IfID: link.IfID})
+	}
+	return out
+}
+
+func extractVerifiedChildStates(row map[string]any, link manifest.Link) ([]State, error) {
+	childrenRaw, _ := row["child-sas"].(map[string]any)
+	if len(childrenRaw) == 0 {
+		return nil, nil
+	}
+	_, expectedChildren := expectedChildMap(link)
+	var out []State
+	for _, rawInfo := range childrenRaw {
+		info, ok := rawInfo.(map[string]any)
+		if !ok {
+			return nil, unowned("CHILD selector, interface, mode or proposal differs from the manifest.")
+		}
+		if err := validateChildEntry(info, link, expectedChildren); err != nil {
+			return nil, err
+		}
+		out = append(out, extractChildSPIStates(info, link)...)
+	}
+	return out, nil
+}
+
+func uniqueSortedUint64(in []uint64, exclude uint64) []uint64 {
+	if len(in) == 0 {
+		return nil
+	}
+	seen := make(map[uint64]struct{}, len(in))
+	out := make([]uint64, 0, len(in))
+	for _, v := range in {
+		if v == 0 || v == exclude {
+			continue
+		}
+		if _, ok := seen[v]; ok {
+			continue
+		}
+		seen[v] = struct{}{}
+		out = append(out, v)
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i] < out[j] })
+	return out
+}
+
+func uniqueSortedStates(in []State) []State {
+	if len(in) == 0 {
+		return nil
+	}
+	seen := make(map[State]struct{}, len(in))
+	out := make([]State, 0, len(in))
+	for _, st := range in {
+		if _, ok := seen[st]; ok {
+			continue
+		}
+		seen[st] = struct{}{}
+		out = append(out, st)
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].IfID != out[j].IfID {
+			return out[i].IfID < out[j].IfID
+		}
+		if out[i].ReqID != out[j].ReqID {
+			return out[i].ReqID < out[j].ReqID
+		}
+		if out[i].SPI != out[j].SPI {
+			return out[i].SPI < out[j].SPI
+		}
+		if out[i].Source != out[j].Source {
+			return out[i].Source < out[j].Source
+		}
+		return out[i].Destination < out[j].Destination
+	})
+	return out
+}
+
 func parseIKE(name string, row map[string]any, link manifest.Link) (Ike, error) {
 	if strVal(row["version"]) != strconv.Itoa(link.EffectiveIKEVersion()) || strVal(row["local-host"]) != link.Source || strVal(row["remote-host"]) != link.Peer {
 		return Ike{}, unowned("IKE identity, endpoint or proposal differs from the active manifest.")
@@ -305,11 +463,7 @@ func parseIKE(name string, row map[string]any, link manifest.Link) (Ike, error) 
 		return Ike{}, unowned("IKE identity, endpoint or proposal differs from the active manifest.")
 	}
 
-	specs := link.ChildSpecs()
-	expectedChildren := make(map[string]manifest.ChildSpec, len(specs))
-	for _, sp := range specs {
-		expectedChildren[sp.Name] = sp
-	}
+	specs, expectedChildren := expectedChildMap(link)
 
 	childrenRaw, _ := row["child-sas"].(map[string]any)
 	parsed := make(map[string]Child, len(expectedChildren))
@@ -319,63 +473,20 @@ func parseIKE(name string, row map[string]any, link manifest.Link) (Ike, error) 
 		if !ok {
 			return Ike{}, unowned("CHILD selector, interface, mode or proposal differs from the manifest.")
 		}
+		if err := validateChildEntry(info, link, expectedChildren); err != nil {
+			return Ike{}, err
+		}
 		cName := strVal(info["name"])
-		exp, ok := expectedChildren[cName]
-		if !ok || strVal(info["protocol"]) != "ESP" || strVal(info["mode"]) != "TUNNEL" {
-			return Ike{}, unowned("CHILD selector, interface, mode or proposal differs from the manifest.")
-		}
-		ifIn, err1 := positiveUint(strVal(info["if-id-in"]), 16)
-		ifOut, err2 := positiveUint(strVal(info["if-id-out"]), 16)
-		if err1 != nil || err2 != nil || uint32(ifIn) != link.IfID || uint32(ifOut) != link.IfID {
-			return Ike{}, unowned("CHILD selector, interface, mode or proposal differs from the manifest.")
-		}
-		allowWild := link.SelectorMode == "route_based"
-		var localTS, remoteTS []string
-		for _, s := range strSlice(info["local-ts"]) {
-			c, err := parseCIDR(s, allowWild)
-			if err != nil {
-				return Ike{}, unowned("CHILD selector, interface, mode or proposal differs from the manifest.")
-			}
-			localTS = append(localTS, c)
-		}
-		for _, s := range strSlice(info["remote-ts"]) {
-			c, err := parseCIDR(s, allowWild)
-			if err != nil {
-				return Ike{}, unowned("CHILD selector, interface, mode or proposal differs from the manifest.")
-			}
-			remoteTS = append(remoteTS, c)
-		}
-		if !sameStringSet(localTS, exp.LocalTS) || !sameStringSet(remoteTS, exp.RemoteTS) {
-			return Ike{}, unowned("CHILD selector, interface, mode or proposal differs from the manifest.")
-		}
-		for k := range info {
-			if strings.HasPrefix(k, "mark-") || strings.HasPrefix(k, "cpi-") {
-				return Ike{}, unowned("CHILD selector, interface, mode or proposal differs from the manifest.")
-			}
-		}
-		if !MatchProposal(info, link.ESPProposal, false) {
-			return Ike{}, unowned("CHILD selector, interface, mode or proposal differs from the manifest.")
-		}
 
 		cState := strVal(info["state"])
 		if cState == "REKEYED" || cState == "DELETING" {
 			// IKEv1 keeps superseded CHILD SAs in REKEYED/DELETING alongside the newly
 			// installed SA until hard lifetime expiry; track their SPIs for XFRM correlation.
-			if reqID, err := positiveUint(strVal(info["reqid"]), 10); err == nil {
-				if spiIn, err := positiveUint(strVal(info["spi-in"]), 16); err == nil {
-					retiredStates = append(retiredStates, State{Source: link.Peer, Destination: link.Source, SPI: uint32(spiIn), ReqID: uint32(reqID), IfID: link.IfID})
-				}
-				if spiOut, err := positiveUint(strVal(info["spi-out"]), 16); err == nil {
-					retiredStates = append(retiredStates, State{Source: link.Source, Destination: link.Peer, SPI: uint32(spiOut), ReqID: uint32(reqID), IfID: link.IfID})
-				}
-			}
+			retiredStates = append(retiredStates, extractChildSPIStates(info, link)...)
 			continue
 		}
 		if cState != "INSTALLED" {
 			return Ike{}, transition("A CHILD SA has not reached a stable installed state.")
-		}
-		if _, dup := parsed[cName]; dup {
-			return Ike{}, transition("Multiple CHILD generations require a stable VICI snapshot.")
 		}
 
 		reqID, err := positiveUint(strVal(info["reqid"]), 10)
@@ -402,12 +513,30 @@ func parseIKE(name string, row map[string]any, link manifest.Link) (Ike, error) 
 			}
 			counts[idx] = v
 		}
-		parsed[cName] = Child{
+		cand := Child{
 			UniqueID: uid,
 			Inbound:  State{Source: link.Peer, Destination: link.Source, SPI: uint32(spiIn), ReqID: uint32(reqID), IfID: link.IfID},
 			Outbound: State{Source: link.Source, Destination: link.Peer, SPI: uint32(spiOut), ReqID: uint32(reqID), IfID: link.IfID},
 			Counts:   counts,
 		}
+		if prev, dup := parsed[cName]; dup {
+			if link.EffectiveIKEVersion() != 1 {
+				return Ike{}, transition("Multiple CHILD generations require a stable VICI snapshot.")
+			}
+			// IKEv1 parallel Quick Mode negotiations can keep multiple INSTALLED CHILD SAs simultaneously;
+			// promote the newer uniqueid and treat the older generation's SPIs as valid retired states.
+			winner, loser := cand, prev
+			if prev.UniqueID > cand.UniqueID {
+				winner, loser = prev, cand
+			}
+			for idx := 0; idx < 4; idx++ {
+				winner.Counts[idx] += loser.Counts[idx]
+			}
+			retiredStates = append(retiredStates, loser.Inbound, loser.Outbound)
+			parsed[cName] = winner
+			continue
+		}
+		parsed[cName] = cand
 	}
 
 	var ordered []NamedChild
@@ -450,29 +579,13 @@ func parseIKE(name string, row map[string]any, link manifest.Link) (Ike, error) 
 		return Ike{}, err
 	}
 
-	sort.Slice(retiredStates, func(i, j int) bool {
-		if retiredStates[i].IfID != retiredStates[j].IfID {
-			return retiredStates[i].IfID < retiredStates[j].IfID
-		}
-		if retiredStates[i].ReqID != retiredStates[j].ReqID {
-			return retiredStates[i].ReqID < retiredStates[j].ReqID
-		}
-		if retiredStates[i].SPI != retiredStates[j].SPI {
-			return retiredStates[i].SPI < retiredStates[j].SPI
-		}
-		if retiredStates[i].Source != retiredStates[j].Source {
-			return retiredStates[i].Source < retiredStates[j].Source
-		}
-		return retiredStates[i].Destination < retiredStates[j].Destination
-	})
-
 	return Ike{
 		Name:          name,
 		UniqueID:      ikeUID,
 		Cookies:       [2]uint64{initSPI, respSPI},
 		Child:         summary,
 		Children:      ordered,
-		RetiredStates: retiredStates,
+		RetiredStates: uniqueSortedStates(retiredStates),
 	}, nil
 }
 
@@ -484,32 +597,107 @@ func ParseVICI(events []map[string]any, m *manifest.DeploymentManifest) (*Snapsh
 			links[l.Name()] = l
 		}
 	}
-	result := make(map[string]Ike)
+	byName := make(map[string][]map[string]any)
 	for _, ev := range events {
 		for name, rawRow := range ev {
-			link, ok := links[name]
-			if !ok {
+			if _, ok := links[name]; !ok {
 				return nil, unowned("VICI reported an IKE SA outside the active manifest.")
-			}
-			if _, dup := result[name]; dup {
-				return nil, transition("Multiple IKE generations require a stable VICI snapshot.")
 			}
 			row, ok := rawRow.(map[string]any)
 			if !ok {
 				return nil, unowned("VICI reported an IKE SA outside the active manifest.")
 			}
-			ike, err := parseIKE(name, row, link)
+			byName[name] = append(byName[name], row)
+		}
+	}
+	names := make([]string, 0, len(byName))
+	for name := range byName {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+
+	ikes := make([]Ike, 0, len(names))
+	for _, name := range names {
+		link := links[name]
+		rows := byName[name]
+		if link.EffectiveIKEVersion() != 1 {
+			if len(rows) > 1 {
+				return nil, transition("Multiple IKE generations require a stable VICI snapshot.")
+			}
+			ike, err := parseIKE(name, rows[0], link)
 			if err != nil {
 				return nil, err
 			}
-			result[name] = ike
+			ikes = append(ikes, ike)
+			continue
 		}
+
+		var established []Ike
+		var transientIDs []uint64
+		var transientRetired []State
+		var firstTransitionErr error
+		for _, row := range rows {
+			ike, err := parseIKE(name, row, link)
+			if err == nil {
+				established = append(established, ike)
+				continue
+			}
+			if se, ok := secureio.AsStop(err); ok && se.Reason == "SA_TRANSITION" {
+				if firstTransitionErr == nil {
+					firstTransitionErr = err
+				}
+				if strVal(row["state"]) != "ESTABLISHED" {
+					if uid, uerr := positiveUint(strVal(row["uniqueid"]), 10); uerr == nil {
+						transientIDs = append(transientIDs, uid)
+					}
+					if row["child-sas"] != nil {
+						rStates, rerr := extractVerifiedChildStates(row, link)
+						if rerr != nil {
+							return nil, rerr
+						}
+						transientRetired = append(transientRetired, rStates...)
+					}
+				}
+				continue
+			}
+			return nil, err
+		}
+		if len(established) == 0 {
+			return nil, firstTransitionErr
+		}
+		sort.Slice(established, func(i, j int) bool {
+			a, b := established[i], established[j]
+			aHasChild, bHasChild := a.Child != nil, b.Child != nil
+			if aHasChild != bHasChild {
+				return aHasChild
+			}
+			if len(a.Children) != len(b.Children) {
+				return len(a.Children) > len(b.Children)
+			}
+			return a.UniqueID > b.UniqueID
+		})
+
+		primary := established[0]
+		extraIDs := make([]uint64, 0, len(established)-1+len(transientIDs))
+		retired := append([]State(nil), primary.RetiredStates...)
+		for _, sec := range established[1:] {
+			extraIDs = append(extraIDs, sec.UniqueID)
+			retired = append(retired, sec.RetiredStates...)
+			for _, nc := range sec.Children {
+				retired = append(retired, nc.Child.Inbound, nc.Child.Outbound)
+				if primary.Child != nil {
+					for idx := 0; idx < 4; idx++ {
+						primary.Child.Counts[idx] += nc.Child.Counts[idx]
+					}
+				}
+			}
+		}
+		extraIDs = append(extraIDs, transientIDs...)
+		retired = append(retired, transientRetired...)
+		primary.ExtraUniqueIDs = uniqueSortedUint64(extraIDs, primary.UniqueID)
+		primary.RetiredStates = uniqueSortedStates(retired)
+		ikes = append(ikes, primary)
 	}
-	ikes := make([]Ike, 0, len(result))
-	for _, ike := range result {
-		ikes = append(ikes, ike)
-	}
-	sort.Slice(ikes, func(i, j int) bool { return ikes[i].Name < ikes[j].Name })
 	return &Snapshot{IKES: ikes, Manifest: m}, nil
 }
 

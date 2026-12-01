@@ -613,6 +613,7 @@ func ConnectionSettings(l Link) map[string]any {
 		conn["aggressive"] = "no"
 		conn["reauth_time"] = fmt.Sprintf("%ds", l.IKELifetime)
 		conn["encap"] = "no"
+		conn["unique"] = "replace"
 	} else {
 		conn["reauth_time"] = "0"
 		conn["rekey_time"] = fmt.Sprintf("%ds", l.IKELifetime)
@@ -639,6 +640,7 @@ func SwanctlConfig(m *DeploymentManifest, keys map[string][]byte) string {
 				fmt.Fprintf(&b, "        dpd_delay = %ds\n", l.DPDDelay)
 				fmt.Fprintf(&b, "        mobike = no\n")
 				fmt.Fprintf(&b, "        encap = no\n")
+				fmt.Fprintf(&b, "        unique = replace\n")
 			} else {
 				fmt.Fprintf(&b, "        reauth_time = 0\n")
 				fmt.Fprintf(&b, "        rekey_time = %ds\n", l.IKELifetime)
