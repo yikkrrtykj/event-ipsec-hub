@@ -1192,6 +1192,83 @@ func (h *OSHost) CheckPaths(
 	return nil
 }
 
+func isKernelProtocol(proto string) bool {
+	// `ip -j -N` reports RTPROT_KERNEL as numeric "2" while non-numeric queries emit "kernel".
+	return proto == "kernel" || proto == "2"
+}
+
+func filterForeignRoutes(routes []map[string]any, ownedRoutes map[RouteKey]struct{}, ownedLinks map[string]struct{}) ([]map[string]any, []map[string]any) {
+	var foreignRoutes, defaultRoutes []map[string]any
+	for _, r := range routes {
+		rk := ParseRouteKey(r)
+		if _, ok := ownedRoutes[rk]; ok {
+			continue
+		}
+		if isKernelProtocol(rk.Protocol) && rk.Dev != "" {
+			if _, ok := ownedLinks[rk.Dev]; ok {
+				continue
+			}
+		}
+		if r["dst"] != "default" && rk.Dev != "" && isDockerInterfaceName(rk.Dev) {
+			continue
+		}
+		foreignRoutes = append(foreignRoutes, r)
+		if r["dst"] == "default" {
+			defaultRoutes = append(defaultRoutes, r)
+		}
+	}
+	return foreignRoutes, defaultRoutes
+}
+
+func filterForeignLinks(links []map[string]any, ownedLinks map[string]struct{}) []map[string]any {
+	var foreignLinks []map[string]any
+	for _, l := range links {
+		name, _ := l["ifname"].(string)
+		if _, ok := ownedLinks[name]; ok || isDockerInterfaceName(name) {
+			continue
+		}
+		var linkKind any
+		if li, ok := l["linkinfo"].(map[string]any); ok {
+			lk := map[string]any{}
+			if v, ok := li["info_kind"]; ok {
+				lk["info_kind"] = v
+			}
+			if v, ok := li["info_slave_kind"]; ok {
+				lk["info_slave_kind"] = v
+			}
+			linkKind = lk
+		}
+		foreignLinks = append(foreignLinks, map[string]any{
+			"ifname":   l["ifname"],
+			"address":  l["address"],
+			"mtu":      l["mtu"],
+			"linkinfo": linkKind,
+		})
+	}
+	return foreignLinks
+}
+
+func summarizeAddresses(addrs []map[string]any, ownedLinks map[string]struct{}) []any {
+	var addrSummary []any
+	for _, row := range addrs {
+		name, _ := row["ifname"].(string)
+		if _, ok := ownedLinks[name]; ok || isDockerInterfaceName(name) {
+			continue
+		}
+		var tuples []string
+		if infos, ok := row["addr_info"].([]any); ok {
+			for _, it := range infos {
+				if im, ok := it.(map[string]any); ok {
+					tuples = append(tuples, fmt.Sprintf("%v|%v|%v", im["family"], im["local"], im["prefixlen"]))
+				}
+			}
+		}
+		sort.Strings(tuples)
+		addrSummary = append(addrSummary, []any{name, tuples})
+	}
+	return addrSummary
+}
+
 func (h *OSHost) Baseline(
 	rules, routes, links, foreignNFT []map[string]any,
 	ownedRoutes map[RouteKey]struct{},
@@ -1229,67 +1306,15 @@ func (h *OSHost) Baseline(
 	}
 	sort.Strings(sshListeners)
 
-	var foreignRules, defaultRoutes, foreignRoutes, foreignLinks []map[string]any
+	var foreignRules []map[string]any
 	for _, r := range rules {
 		if _, ok := ownedRules[ParseRuleKey(r)]; !ok {
 			foreignRules = append(foreignRules, r)
 		}
 	}
-	for _, r := range routes {
-		rk := ParseRouteKey(r)
-		if _, ok := ownedRoutes[rk]; ok {
-			continue
-		}
-		if rk.Protocol == "kernel" && rk.Dev != "" {
-			if _, ok := ownedLinks[rk.Dev]; ok {
-				continue
-			}
-		}
-		foreignRoutes = append(foreignRoutes, r)
-		if r["dst"] == "default" {
-			defaultRoutes = append(defaultRoutes, r)
-		}
-	}
-	for _, l := range links {
-		name, _ := l["ifname"].(string)
-		if _, ok := ownedLinks[name]; ok || strings.HasPrefix(name, "veth") {
-			continue
-		}
-		var linkKind any
-		if li, ok := l["linkinfo"].(map[string]any); ok {
-			lk := map[string]any{}
-			if v, ok := li["info_kind"]; ok {
-				lk["info_kind"] = v
-			}
-			if v, ok := li["info_slave_kind"]; ok {
-				lk["info_slave_kind"] = v
-			}
-			linkKind = lk
-		}
-		foreignLinks = append(foreignLinks, map[string]any{
-			"ifname":   l["ifname"],
-			"address":  l["address"],
-			"mtu":      l["mtu"],
-			"linkinfo": linkKind,
-		})
-	}
-	var addrSummary []any
-	for _, row := range addrs {
-		name, _ := row["ifname"].(string)
-		if _, ok := ownedLinks[name]; ok || strings.HasPrefix(name, "veth") {
-			continue
-		}
-		var tuples []string
-		if infos, ok := row["addr_info"].([]any); ok {
-			for _, it := range infos {
-				if im, ok := it.(map[string]any); ok {
-					tuples = append(tuples, fmt.Sprintf("%v|%v|%v", im["family"], im["local"], im["prefixlen"]))
-				}
-			}
-		}
-		sort.Strings(tuples)
-		addrSummary = append(addrSummary, []any{name, tuples})
-	}
+	foreignRoutes, defaultRoutes := filterForeignRoutes(routes, ownedRoutes, ownedLinks)
+	foreignLinks := filterForeignLinks(links, ownedLinks)
+	addrSummary := summarizeAddresses(addrs, ownedLinks)
 
 	sysctlMap := make(map[string]string, 3)
 	for _, k := range []string{"ip_forward", "conf.all.rp_filter", "conf.default.rp_filter"} {

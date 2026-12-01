@@ -866,7 +866,7 @@ func (d *Deployment) change(action string, prof *profile.Profile, identifier str
 		}
 		d.record["failure"] = reason
 		_ = d.setPhase("FAILED")
-		if recErr := d.recover(false); recErr != nil {
+		if recErr := d.recover(maintenance); recErr != nil {
 			return nil, recErr
 		}
 		return nil, secureio.Stop(fmt.Sprintf("%s failed; pre-state restored. %s Journal %v.", action, reason, d.record["id"]))
@@ -1046,6 +1046,145 @@ func (d *Deployment) backup(confirmed bool) (map[string]any, error) {
 	return map[string]any{"status": "PASS", "detail": "Project snapshot verified.", "backup_id": id}, nil
 }
 
+func baselineChangedKeys(oldBase, newBase map[string]string) []string {
+	seen := make(map[string]struct{}, len(oldBase)+len(newBase))
+	for k := range oldBase {
+		seen[k] = struct{}{}
+	}
+	for k := range newBase {
+		seen[k] = struct{}{}
+	}
+	changed := make([]string, 0, len(seen))
+	for k := range seen {
+		if oldBase[k] != newBase[k] {
+			changed = append(changed, k)
+		}
+	}
+	sort.Strings(changed)
+	return changed
+}
+
+func (d *Deployment) verifyRecordBaseline(inst *installer.Record, rec *live.ActiveRecord) (*manifest.DeploymentManifest, map[string]string, string, error) {
+	if _, err := keysFor(rec); err != nil {
+		return nil, nil, "", err
+	}
+	m, _, err := live.ManifestFromActive(rec)
+	if err != nil {
+		return nil, nil, "", err
+	}
+	mgr := resources.NewManager(d.Host, inst.Token, []*manifest.DeploymentManifest{m})
+	ownedNames := make(map[string]struct{})
+	if m != nil {
+		for _, l := range m.Links {
+			ownedNames[l.Name()] = struct{}{}
+		}
+	}
+	pid, err := d.Host.AssertDaemon(ownedNames)
+	if err != nil {
+		return nil, nil, "", err
+	}
+	newBase, err := mgr.Preflight(m)
+	if err != nil {
+		return nil, nil, "", err
+	}
+	liveSnap, err := sa.Inventory(d.Host, m, pid, 4, 200*time.Millisecond)
+	if err != nil {
+		return nil, nil, "", err
+	}
+	obsNFT, err := mgr.Verify(m, newBase, "", liveSnap)
+	if err != nil {
+		return nil, nil, "", err
+	}
+	return m, newBase, obsNFT, nil
+}
+
+func (d *Deployment) rebaseline(confirmed bool) (map[string]any, error) {
+	inst, err := InstalledRecord()
+	if err != nil {
+		return nil, err
+	}
+	active, err := ReadActiveRecord()
+	if err != nil {
+		return nil, err
+	}
+	pending, err := ReadJournalRecord()
+	if err != nil {
+		return nil, err
+	}
+
+	pendingID := ""
+	pendingUnfinished := false
+	if pending != nil {
+		phase, _ := pending["phase"].(string)
+		if !Terminal[phase] {
+			pendingUnfinished = true
+			pendingID, _ = pending["id"].(string)
+		}
+	}
+
+	chosen := active
+	var oldBase map[string]string
+	if chosen != nil {
+		oldBase = chosen.HostBaseline
+	}
+	_, newBase, obsNFT, verifyErr := d.verifyRecordBaseline(inst, chosen)
+	if verifyErr != nil && pendingUnfinished && pending["action"] == "apply" && pending["target"] != nil {
+		if targetRec, terr := decodeAs[live.ActiveRecord](pending["target"]); terr == nil && targetRec != nil {
+			if _, tBase, tNFT, tVerifyErr := d.verifyRecordBaseline(inst, targetRec); tVerifyErr == nil {
+				chosen = targetRec
+				newBase = tBase
+				obsNFT = tNFT
+				verifyErr = nil
+			}
+		}
+	}
+	if verifyErr != nil {
+		return nil, verifyErr
+	}
+
+	changedKeys := baselineChangedKeys(oldBase, newBase)
+	if !confirmed {
+		return map[string]any{
+			"status":             "PASS",
+			"detail":             "Dry-run; host baseline and state records were not changed.",
+			"changed_keys":       changedKeys,
+			"pending_journal_id": pendingID,
+		}, nil
+	}
+
+	if chosen != nil {
+		chosen.HostBaseline = newBase
+		chosen.NFTSHA256 = obsNFT
+		if err := secureio.WriteRecord(ActivePath, chosen); err != nil {
+			return nil, err
+		}
+	}
+
+	clearedJournal := ""
+	if pendingUnfinished && pending != nil {
+		now := nowISO()
+		pending["phase"] = "RESTORED"
+		pending["rebaselined_at"] = now
+		pending["updated_at"] = now
+		if err := secureio.WriteRecord(JournalPath, pending); err != nil {
+			return nil, err
+		}
+		if pendingID != "" {
+			if err := secureio.WriteRecord(filepath.Join(HistoryDir, pendingID+".json"), pending); err != nil {
+				return nil, err
+			}
+		}
+		clearedJournal = pendingID
+	}
+
+	return map[string]any{
+		"status":          "PASS",
+		"detail":          "REBASELINED: host baseline refreshed and verified against live project resources.",
+		"changed_keys":    changedKeys,
+		"cleared_journal": clearedJournal,
+	}, nil
+}
+
 func (d *Deployment) saOp(action, site, kind string, confirmed bool) (map[string]any, error) {
 	inst, err := InstalledRecord()
 	if err != nil {
@@ -1155,6 +1294,9 @@ func (d *Deployment) Dispatch(opts DispatchOptions) (map[string]any, error) {
 }
 
 func (d *Deployment) dispatchInner(opts DispatchOptions) (map[string]any, error) {
+	if opts.Action == "rebaseline" {
+		return d.rebaseline(opts.Confirmed)
+	}
 	pending, err := ReadJournalRecord()
 	if err != nil {
 		return nil, err

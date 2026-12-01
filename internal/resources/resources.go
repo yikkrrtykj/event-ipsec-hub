@@ -472,10 +472,10 @@ func (m *Manager) Replace(target *manifest.DeploymentManifest, keys map[string][
 	}
 	if target != nil {
 		for _, l := range target.Links {
+			if _, err := m.Host.Command("XFRM address flush", []string{"ip", "-4", "addr", "flush", "dev", l.Name()}, nil, nil, 30*time.Second, true); err != nil {
+				return err
+			}
 			if l.TunnelLocalCIDR != "" {
-				if _, err := m.Host.Command("XFRM address flush", []string{"ip", "-4", "addr", "flush", "dev", l.Name()}, nil, nil, 30*time.Second, true); err != nil {
-					return err
-				}
 				if _, err := m.Host.Command("XFRM address assign", []string{"ip", "-4", "addr", "add", l.TunnelLocalCIDR, "dev", l.Name()}, nil, nil, 30*time.Second, true); err != nil {
 					return err
 				}

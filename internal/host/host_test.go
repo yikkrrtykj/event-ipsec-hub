@@ -261,3 +261,74 @@ func TestFingerprintStripsBridgeTimers(t *testing.T) {
 		t.Fatal("expected bridge ticking timers to be ignored in Fingerprint")
 	}
 }
+
+func TestBaselineFiltersOwnedKernelAndDockerRoutesLinksAddrs(t *testing.T) {
+	ownedRoutes := map[RouteKey]struct{}{
+		{Destination: "192.0.2.0/24", Kind: "unicast", Dev: "ivp000000c9", Metric: "10", Protocol: "242", Table: "254"}: {},
+		{Destination: "192.0.2.0/24", Kind: "blackhole", Dev: "", Metric: "32760", Protocol: "242", Table: "254"}:     {},
+	}
+	ownedLinks := map[string]struct{}{"ivp000000c9": {}}
+
+	baseRoutes := []map[string]any{
+		{"dst": "default", "gateway": "198.51.100.1", "dev": "eth0", "protocol": "static", "table": "254"},
+		{"dst": "198.51.100.0/25", "dev": "eth0", "protocol": "2", "scope": "link", "table": "254"},
+		{"dst": "192.0.2.0/24", "dev": "ivp000000c9", "protocol": "242", "metric": 10, "table": "254"},
+		{"dst": "192.0.2.0/24", "type": "blackhole", "protocol": "242", "metric": 32760, "table": "254"},
+		{"dst": "172.17.0.0/16", "dev": "docker0", "protocol": "2", "scope": "link", "table": "254"},
+	}
+
+	// Simulate adding /30 probe IP (emitting numeric `protocol: "2"` kernel routes on owned XFRM link)
+	// plus Docker container route churn (`linkdown` flag toggle on docker0 and ephemeral br-* / veth* routes).
+	churnedRoutes := append([]map[string]any{}, baseRoutes[:4]...)
+	churnedRoutes = append(churnedRoutes,
+		map[string]any{"dst": "169.254.201.0/30", "dev": "ivp000000c9", "protocol": "2", "scope": "link", "table": "254"},
+		map[string]any{"dst": "169.254.201.1", "dev": "ivp000000c9", "type": "local", "protocol": "2", "table": "255"},
+		map[string]any{"dst": "169.254.201.3", "dev": "ivp000000c9", "type": "broadcast", "protocol": "kernel", "table": "255"},
+		map[string]any{"dst": "172.17.0.0/16", "dev": "docker0", "protocol": "2", "flags": []string{"linkdown"}, "table": "254"},
+		map[string]any{"dst": "172.18.0.0/16", "dev": "br-9a8b7c6d", "protocol": "2", "table": "254"},
+		map[string]any{"dst": "10.88.0.2", "dev": "veth1234", "protocol": "2", "table": "254"},
+	)
+
+	fr1, def1 := filterForeignRoutes(baseRoutes, ownedRoutes, ownedLinks)
+	fr2, def2 := filterForeignRoutes(churnedRoutes, ownedRoutes, ownedLinks)
+	if Fingerprint(fr1) != Fingerprint(fr2) {
+		t.Fatalf("expected owned kernel and Docker routes to leave foreign_routes fingerprint unchanged")
+	}
+	if len(def1) != 1 || Fingerprint(def1) != Fingerprint(def2) {
+		t.Fatalf("expected default routes preserved cleanly, got len=%d", len(def1))
+	}
+
+	// A real non-Docker foreign route on eth0 MUST still trigger foreign_routes drift.
+	withRealForeign := append(append([]map[string]any{}, baseRoutes...),
+		map[string]any{"dst": "10.99.0.0/24", "dev": "eth0", "gateway": "198.51.100.1", "table": "254"},
+	)
+	fr3, _ := filterForeignRoutes(withRealForeign, ownedRoutes, ownedLinks)
+	if Fingerprint(fr1) == Fingerprint(fr3) {
+		t.Fatal("expected non-Docker foreign route on eth0 to alter foreign_routes fingerprint")
+	}
+
+	links := []map[string]any{
+		{"ifname": "lo", "address": "00:00:00:00:00:00", "mtu": 65536},
+		{"ifname": "eth0", "address": "02:00:00:00:00:01", "mtu": 1500},
+		{"ifname": "ivp000000c9", "address": "", "mtu": 1400},
+		{"ifname": "docker0", "address": "02:42:ac:11:00:01", "mtu": 1500},
+		{"ifname": "br-9a8b7c6d", "address": "02:42:00:00:00:01", "mtu": 1500},
+		{"ifname": "veth1234", "address": "fe:00:00:00:00:01", "mtu": 1500},
+	}
+	fl := filterForeignLinks(links, ownedLinks)
+	if len(fl) != 2 || fl[0]["ifname"] != "lo" || fl[1]["ifname"] != "eth0" {
+		t.Fatalf("expected only lo and eth0 in foreign_links, got %+v", fl)
+	}
+
+	addrs := []map[string]any{
+		{"ifname": "eth0", "addr_info": []any{map[string]any{"family": "inet", "local": "198.51.100.10", "prefixlen": 25}}},
+		{"ifname": "ivp000000c9", "addr_info": []any{map[string]any{"family": "inet", "local": "169.254.201.1", "prefixlen": 30}}},
+		{"ifname": "docker0", "addr_info": []any{map[string]any{"family": "inet", "local": "172.17.0.1", "prefixlen": 16}}},
+		{"ifname": "br-9a8b7c6d", "addr_info": []any{map[string]any{"family": "inet", "local": "172.18.0.1", "prefixlen": 16}}},
+		{"ifname": "veth1234", "addr_info": []any{}},
+	}
+	sum := summarizeAddresses(addrs, ownedLinks)
+	if len(sum) != 1 {
+		t.Fatalf("expected only eth0 in address summary, got %+v", sum)
+	}
+}

@@ -184,3 +184,149 @@ func TestParseKernelStatesAndPoliciesUbuntu2404(t *testing.T) {
 		t.Fatalf("unexpected parsed policies: %+v", policies)
 	}
 }
+
+func TestParseVICIAndCorrelateIKEv1RekeyedChildCoexistence(t *testing.T) {
+	p, err := profile.LoadProfile(filepath.Join("..", "..", "config", "esports-multi-ob-hillstone.example.yaml"))
+	if err != nil {
+		t.Fatalf("load profile: %v", err)
+	}
+	one := 1
+	if p.Security == nil {
+		t.Fatal("expected security block")
+	}
+	p.Security.IKEVersion = &one
+	m, err := manifest.BuildManifest(p)
+	if err != nil {
+		t.Fatalf("BuildManifest: %v", err)
+	}
+
+	var ob1 manifest.Link
+	for _, l := range m.Links {
+		if l.SiteID == "ob-venue-1" {
+			ob1 = l
+			break
+		}
+	}
+
+	mkChild := func(uid, state, spiIn, spiOut string, bytesIn, bytesOut uint64) map[string]any {
+		return map[string]any{
+			"name":         ob1.Child(),
+			"uniqueid":     uid,
+			"reqid":        "1",
+			"state":        state,
+			"protocol":     "ESP",
+			"mode":         "TUNNEL",
+			"spi-in":       spiIn,
+			"spi-out":      spiOut,
+			"if-id-in":     fmt.Sprintf("%08x", ob1.IfID),
+			"if-id-out":    fmt.Sprintf("%08x", ob1.IfID),
+			"local-ts":     []string{"0.0.0.0/0"},
+			"remote-ts":    []string{"0.0.0.0/0"},
+			"encr-alg":     "AES_CBC",
+			"encr-keysize": "256",
+			"integ-alg":    "HMAC_SHA2_256_128",
+			"dh-group":     "MODP_2048",
+			"bytes-in":     fmt.Sprintf("%d", bytesIn),
+			"bytes-out":    fmt.Sprintf("%d", bytesOut),
+			"packets-in":   "3",
+			"packets-out":  "4",
+		}
+	}
+
+	ev := map[string]any{
+		ob1.Name(): map[string]any{
+			"version":       "1",
+			"uniqueid":      "75",
+			"state":         "ESTABLISHED",
+			"local-host":    ob1.Source,
+			"remote-host":   ob1.Peer,
+			"local-id":      ob1.LocalID,
+			"remote-id":     ob1.RemoteID,
+			"initiator-spi": "c8fdadcd5bd41b7e",
+			"responder-spi": "251f20287b673e4d",
+			"encr-alg":      "AES_CBC",
+			"encr-keysize":  "256",
+			"integ-alg":     "HMAC_SHA2_256_128",
+			"prf-alg":       "PRF_HMAC_SHA2_256",
+			"dh-group":      "MODP_2048",
+			"child-sas": map[string]any{
+				ob1.Child() + "-8": mkChild("8", "REKEYED", "c28446e2", "74d2bd41", 0, 0),
+				ob1.Child() + "-9": mkChild("9", "INSTALLED", "c56c12cf", "78d2bd41", 120, 240),
+			},
+		},
+	}
+
+	snap, err := ParseVICI([]map[string]any{ev}, m)
+	if err != nil {
+		t.Fatalf("expected REKEYED + INSTALLED coexistence to parse cleanly, got: %v", err)
+	}
+	ike := snap.Get(ob1.Name())
+	if ike == nil || ike.Child == nil || ike.Child.UniqueID != 9 || ike.Child.Counts != [4]uint64{120, 240, 3, 4} {
+		t.Fatalf("unexpected parsed active IKEv1 child: %+v", ike)
+	}
+	if len(ike.RetiredStates) != 2 {
+		t.Fatalf("expected 2 retired XFRM states from REKEYED child, got %d", len(ike.RetiredStates))
+	}
+
+	stActiveIn := State{ob1.Peer, ob1.Source, 0xc56c12cf, 1, ob1.IfID}
+	stActiveOut := State{ob1.Source, ob1.Peer, 0x78d2bd41, 1, ob1.IfID}
+	stOldIn := State{ob1.Peer, ob1.Source, 0xc28446e2, 1, ob1.IfID}
+	stOldOut := State{ob1.Source, ob1.Peer, 0x74d2bd41, 1, ob1.IfID}
+	spiIn, spiOut := stActiveIn.SPI, stActiveOut.SPI
+	policies := []PolicyEntry{
+		{Policy{"0.0.0.0/0", "0.0.0.0/0", "out", ob1.Source, ob1.Peer, 1, ob1.IfID}, &spiOut},
+		{Policy{"0.0.0.0/0", "0.0.0.0/0", "in", ob1.Peer, ob1.Source, 1, ob1.IfID}, &spiIn},
+		{Policy{"0.0.0.0/0", "0.0.0.0/0", "fwd", ob1.Peer, ob1.Source, 1, ob1.IfID}, &spiIn},
+	}
+
+	for _, states := range [][]State{
+		{stOldIn, stOldOut, stActiveIn, stActiveOut},
+		{stOldIn, stActiveIn, stActiveOut},
+		{stActiveIn, stActiveOut},
+	} {
+		if err := Correlate(snap, m, states, policies); err != nil {
+			t.Fatalf("expected Correlate to pass for %d kernel states, got: %v", len(states), err)
+		}
+	}
+
+	// Missing required active state must still fail.
+	if err := Correlate(snap, m, []State{stOldIn, stOldOut, stActiveIn}, policies); err == nil {
+		t.Fatal("expected Correlate failure when active outbound SPI is missing")
+	}
+
+	// Foreign/unknown SPI in kernel must still fail.
+	foreign := State{ob1.Source, ob1.Peer, 0xdeadbeef, 1, ob1.IfID}
+	if err := Correlate(snap, m, []State{stActiveIn, stActiveOut, foreign}, policies); err == nil {
+		t.Fatal("expected Correlate failure when unknown SPI is present")
+	}
+
+	// Two INSTALLED children for the same child name must fail as transition.
+	ev[ob1.Name()].(map[string]any)["child-sas"] = map[string]any{
+		ob1.Child() + "-8": mkChild("8", "INSTALLED", "c28446e2", "74d2bd41", 0, 0),
+		ob1.Child() + "-9": mkChild("9", "INSTALLED", "c56c12cf", "78d2bd41", 120, 240),
+	}
+	if _, err := ParseVICI([]map[string]any{ev}, m); err == nil || !strings.Contains(err.Error(), "Multiple CHILD generations") {
+		t.Fatalf("expected duplicate INSTALLED children to fail, got %v", err)
+	}
+
+	// Transient REKEYING state must trigger transition retry.
+	rekeying := mkChild("8", "REKEYING", "c28446e2", "74d2bd41", 0, 0)
+	ev[ob1.Name()].(map[string]any)["child-sas"] = map[string]any{
+		ob1.Child() + "-8": rekeying,
+		ob1.Child() + "-9": mkChild("9", "INSTALLED", "c56c12cf", "78d2bd41", 120, 240),
+	}
+	if _, err := ParseVICI([]map[string]any{ev}, m); err == nil || !strings.Contains(err.Error(), "stable installed state") {
+		t.Fatalf("expected REKEYING child to return transition error, got %v", err)
+	}
+
+	// Ownership/selector tampering even on REKEYED child must still be rejected.
+	badRekeyed := mkChild("8", "REKEYED", "c28446e2", "74d2bd41", 0, 0)
+	badRekeyed["remote-ts"] = []string{"10.101.10.0/24"}
+	ev[ob1.Name()].(map[string]any)["child-sas"] = map[string]any{
+		ob1.Child() + "-8": badRekeyed,
+		ob1.Child() + "-9": mkChild("9", "INSTALLED", "c56c12cf", "78d2bd41", 120, 240),
+	}
+	if _, err := ParseVICI([]map[string]any{ev}, m); err == nil || !strings.Contains(err.Error(), "CHILD selector") {
+		t.Fatalf("expected tampered selector on REKEYED child to fail, got %v", err)
+	}
+}

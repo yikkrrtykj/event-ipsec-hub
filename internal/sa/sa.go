@@ -187,11 +187,12 @@ type NamedChild struct {
 }
 
 type Ike struct {
-	Name     string
-	UniqueID uint64
-	Cookies  [2]uint64
-	Child    *Child
-	Children []NamedChild
+	Name          string
+	UniqueID      uint64
+	Cookies       [2]uint64
+	Child         *Child
+	Children      []NamedChild
+	RetiredStates []State
 }
 
 func (i Ike) ChildMap() map[string]Child {
@@ -217,6 +218,14 @@ func (i Ike) EqualIdentity(other Ike) bool {
 	}
 	for idx := range i.Children {
 		if i.Children[idx].Name != other.Children[idx].Name || !i.Children[idx].Child.EqualIdentity(other.Children[idx].Child) {
+			return false
+		}
+	}
+	if len(i.RetiredStates) != len(other.RetiredStates) {
+		return false
+	}
+	for idx := range i.RetiredStates {
+		if i.RetiredStates[idx] != other.RetiredStates[idx] {
 			return false
 		}
 	}
@@ -303,20 +312,14 @@ func parseIKE(name string, row map[string]any, link manifest.Link) (Ike, error) 
 	}
 
 	childrenRaw, _ := row["child-sas"].(map[string]any)
-	if len(childrenRaw) > len(expectedChildren) {
-		return Ike{}, transition("Multiple CHILD generations require a stable VICI snapshot.")
-	}
-
-	parsed := make(map[string]Child, len(childrenRaw))
+	parsed := make(map[string]Child, len(expectedChildren))
+	var retiredStates []State
 	for _, rawInfo := range childrenRaw {
 		info, ok := rawInfo.(map[string]any)
 		if !ok {
 			return Ike{}, unowned("CHILD selector, interface, mode or proposal differs from the manifest.")
 		}
 		cName := strVal(info["name"])
-		if _, dup := parsed[cName]; dup {
-			return Ike{}, transition("Multiple CHILD generations require a stable VICI snapshot.")
-		}
 		exp, ok := expectedChildren[cName]
 		if !ok || strVal(info["protocol"]) != "ESP" || strVal(info["mode"]) != "TUNNEL" {
 			return Ike{}, unowned("CHILD selector, interface, mode or proposal differs from the manifest.")
@@ -353,8 +356,26 @@ func parseIKE(name string, row map[string]any, link manifest.Link) (Ike, error) 
 		if !MatchProposal(info, link.ESPProposal, false) {
 			return Ike{}, unowned("CHILD selector, interface, mode or proposal differs from the manifest.")
 		}
-		if strVal(info["state"]) != "INSTALLED" {
+
+		cState := strVal(info["state"])
+		if cState == "REKEYED" || cState == "DELETING" {
+			// IKEv1 keeps superseded CHILD SAs in REKEYED/DELETING alongside the newly
+			// installed SA until hard lifetime expiry; track their SPIs for XFRM correlation.
+			if reqID, err := positiveUint(strVal(info["reqid"]), 10); err == nil {
+				if spiIn, err := positiveUint(strVal(info["spi-in"]), 16); err == nil {
+					retiredStates = append(retiredStates, State{Source: link.Peer, Destination: link.Source, SPI: uint32(spiIn), ReqID: uint32(reqID), IfID: link.IfID})
+				}
+				if spiOut, err := positiveUint(strVal(info["spi-out"]), 16); err == nil {
+					retiredStates = append(retiredStates, State{Source: link.Source, Destination: link.Peer, SPI: uint32(spiOut), ReqID: uint32(reqID), IfID: link.IfID})
+				}
+			}
+			continue
+		}
+		if cState != "INSTALLED" {
 			return Ike{}, transition("A CHILD SA has not reached a stable installed state.")
+		}
+		if _, dup := parsed[cName]; dup {
+			return Ike{}, transition("Multiple CHILD generations require a stable VICI snapshot.")
 		}
 
 		reqID, err := positiveUint(strVal(info["reqid"]), 10)
@@ -429,12 +450,29 @@ func parseIKE(name string, row map[string]any, link manifest.Link) (Ike, error) 
 		return Ike{}, err
 	}
 
+	sort.Slice(retiredStates, func(i, j int) bool {
+		if retiredStates[i].IfID != retiredStates[j].IfID {
+			return retiredStates[i].IfID < retiredStates[j].IfID
+		}
+		if retiredStates[i].ReqID != retiredStates[j].ReqID {
+			return retiredStates[i].ReqID < retiredStates[j].ReqID
+		}
+		if retiredStates[i].SPI != retiredStates[j].SPI {
+			return retiredStates[i].SPI < retiredStates[j].SPI
+		}
+		if retiredStates[i].Source != retiredStates[j].Source {
+			return retiredStates[i].Source < retiredStates[j].Source
+		}
+		return retiredStates[i].Destination < retiredStates[j].Destination
+	})
+
 	return Ike{
-		Name:     name,
-		UniqueID: ikeUID,
-		Cookies:  [2]uint64{initSPI, respSPI},
-		Child:    summary,
-		Children: ordered,
+		Name:          name,
+		UniqueID:      ikeUID,
+		Cookies:       [2]uint64{initSPI, respSPI},
+		Child:         summary,
+		Children:      ordered,
+		RetiredStates: retiredStates,
 	}, nil
 }
 
@@ -696,11 +734,18 @@ func ParseKernelPolicies(output string) ([]PolicyEntry, error) {
 // Correlate verifies exact 1:1 mapping between VICI CHILD SAs and kernel XFRM states & policies.
 func Correlate(snap *Snapshot, m *manifest.DeploymentManifest, states []State, policies []PolicyEntry) error {
 	expectedStates := make(map[State]struct{})
+	allowedRetired := make(map[State]struct{})
 	expectedPolicies := make(map[Policy]uint32)
 	if m != nil {
 		for _, link := range m.Links {
 			ike := snap.Get(link.Name())
-			if ike == nil || (ike.Child == nil && len(ike.Children) == 0) {
+			if ike == nil {
+				continue
+			}
+			for _, rst := range ike.RetiredStates {
+				allowedRetired[rst] = struct{}{}
+			}
+			if ike.Child == nil && len(ike.Children) == 0 {
 				continue
 			}
 			cmap := ike.ChildMap()
@@ -725,17 +770,23 @@ func Correlate(snap *Snapshot, m *manifest.DeploymentManifest, states []State, p
 		}
 	}
 
-	if len(states) != len(expectedStates) {
-		return unowned("The kernel XFRM state does not map exactly to VICI CHILD SPIs.")
-	}
 	seenStates := make(map[State]struct{}, len(states))
+	seenExpected := make(map[State]struct{}, len(expectedStates))
 	for _, st := range states {
-		if _, ok := expectedStates[st]; !ok {
+		if _, dup := seenStates[st]; dup {
 			return unowned("The kernel XFRM state does not map exactly to VICI CHILD SPIs.")
 		}
 		seenStates[st] = struct{}{}
+		if _, ok := expectedStates[st]; ok {
+			seenExpected[st] = struct{}{}
+			continue
+		}
+		if _, ok := allowedRetired[st]; ok {
+			continue
+		}
+		return unowned("The kernel XFRM state does not map exactly to VICI CHILD SPIs.")
 	}
-	if len(seenStates) != len(expectedStates) {
+	if len(seenExpected) != len(expectedStates) {
 		return unowned("The kernel XFRM state does not map exactly to VICI CHILD SPIs.")
 	}
 

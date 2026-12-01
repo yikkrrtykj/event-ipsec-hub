@@ -2,6 +2,7 @@ package transaction
 
 import (
 	"path/filepath"
+	"reflect"
 	"testing"
 
 	"github.com/yikkrrtykj/event-ipsec-hub/internal/live"
@@ -38,5 +39,15 @@ func TestActiveRecordRoundTripPreservesIntegerTypes(t *testing.T) {
 	}
 	if m == nil || parsed == nil || len(m.Links) != 3 {
 		t.Fatalf("unexpected decoded manifest: m=%v parsed=%v", m, parsed)
+	}
+}
+
+func TestBaselineChangedKeys(t *testing.T) {
+	oldB := map[string]string{"ssh": "a", "foreign_routes": "old", "sysctl": "s", "removed": "x"}
+	newB := map[string]string{"ssh": "a", "foreign_routes": "new", "sysctl": "s", "added": "y"}
+	got := baselineChangedKeys(oldB, newB)
+	want := []string{"added", "foreign_routes", "removed"}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("expected changed keys %v, got %v", want, got)
 	}
 }

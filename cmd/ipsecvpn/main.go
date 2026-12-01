@@ -32,7 +32,7 @@ import (
 	webassets "github.com/yikkrrtykj/event-ipsec-hub/web"
 )
 
-var Version = "4.2.9"
+var Version = "4.2.10"
 
 const (
 	DefaultProfiles = "/etc/ipsecvpn/profiles"
@@ -81,7 +81,7 @@ func run(args []string, stdout, stderr io.Writer) int {
 		return runRender(rest, stdout, stderr)
 	case "export-peer":
 		return runExportPeer(rest, stdout, stderr)
-	case "install", "apply", "backup", "rollback", "uninstall", "initiate", "rekey", "reconnect":
+	case "install", "apply", "backup", "rollback", "uninstall", "initiate", "rekey", "reconnect", "rebaseline":
 		return runHostAction(cmd, rest, stdout, stderr)
 	case "failover":
 		return runFailover(rest, stdout, stderr)
@@ -105,7 +105,7 @@ func run(args []string, stdout, stderr io.Writer) int {
 func printUsage(w io.Writer) {
 	fmt.Fprintln(w, "ipsecvpn — event-ipsec-hub V4.0 Go gateway CLI & Web appliance")
 	fmt.Fprintln(w, "Commands: profiles list | validate | check | status | doctor | plan | render | export-peer")
-	fmt.Fprintln(w, "          install | apply | backup | rollback | uninstall | initiate | rekey | reconnect")
+	fmt.Fprintln(w, "          install | apply | backup | rollback | uninstall | initiate | rekey | reconnect | rebaseline")
 	fmt.Fprintln(w, "          failover status|evaluate|switch-backup|failback|set-role | probe respond|run")
 	fmt.Fprintln(w, "          monitor validate|timeline|metrics | alert test-feishu | agent serve | web serve | boot guard|restore | version")
 }

@@ -103,6 +103,16 @@ func TestCLIFailoverLifecycleAndNonLinuxInstallStop(t *testing.T) {
 	if code != 1 || !strings.Contains(out, `"STOP"`) {
 		t.Fatalf("expected FAIL/STOP on non-Linux install, got %d %s", code, out)
 	}
+
+	// Rebaseline usage & non-Linux guard
+	code, _, _ = runCLI("rebaseline")
+	if code != 2 {
+		t.Fatalf("expected exit 2 when rebaseline lacks --dry-run/--confirm, got %d", code)
+	}
+	code, out, _ = runCLI("rebaseline", "--confirm", "--json")
+	if code != 1 || !strings.Contains(out, `"STOP"`) {
+		t.Fatalf("expected FAIL/STOP on non-Linux rebaseline, got %d %s", code, out)
+	}
 }
 
 func TestCLIMonitorValidateTimelineAndMetrics(t *testing.T) {
