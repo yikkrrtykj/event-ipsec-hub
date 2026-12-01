@@ -95,9 +95,7 @@ function buildOutageAreas(times: string[], samples: MetricSample[]) {
   return areas
 }
 
-function renderCharts() {
-  if (charts.length !== 4) return
-  const isDark = theme.value === 'dark'
+function buildFourOptions(isDark: boolean, disableAnimation = false): any[] {
   const titleColor = isDark ? '#fafafa' : '#09090b'
   const axisColor = isDark ? '#a1a1aa' : '#71717a'
   const splitColor = isDark ? '#27272a' : '#f4f4f5'
@@ -123,29 +121,15 @@ function renderCharts() {
         data: outageAreas
       }
     : undefined
-  if (samples.length) {
-    if (props.focusTsMs && props.focusTsMs > 0) {
-      let best = samples[0]
-      let bestDiff = Math.abs(samples[0].ts_ms - props.focusTsMs)
-      for (const s of samples) {
-        const d = Math.abs(s.ts_ms - props.focusTsMs)
-        if (d < bestDiff) {
-          bestDiff = d
-          best = s
-        }
-      }
-      hovered.value = best
-    } else {
-      hovered.value = samples[samples.length - 1]
-    }
-  } else {
-    hovered.value = null
-  }
 
-  const baseGrid = { left: 60, right: 54, top: 58, bottom: 26 }
+  const baseGrid = { left: 60, right: 54, top: disableAnimation ? 62 : 58, bottom: 26 }
   const axisLabel = { color: axisColor, fontSize: 11 }
   const splitLine = { lineStyle: { color: splitColor } }
   const axisLine = { lineStyle: { color: axisLineColor } }
+  const exportLegend = disableAnimation
+    ? { right: 8, top: 3, itemWidth: 14, itemHeight: 8, textStyle: { color: axisColor, fontSize: 10.5 } }
+    : undefined
+  const animOpt = disableAnimation ? { animation: false } : {}
   const tooltip = {
     trigger: 'axis',
     backgroundColor: tipBg,
@@ -167,181 +151,241 @@ function renderCharts() {
     }
   }
 
-  charts[0].setOption({
-    backgroundColor: 'transparent',
-    title: { text: t('chartL1Title'), left: 8, top: 4, textStyle: { color: titleColor, fontSize: 12.5, fontWeight: 600 } },
-    tooltip,
-    grid: baseGrid,
-    xAxis: { type: 'category', data: times, axisLabel, axisLine, axisPointer: { show: true } },
-    yAxis: [
-      { type: 'value', name: 'RTT (ms)', nameTextStyle: axisLabel, axisLabel, splitLine },
-      { type: 'value', name: t('axisLoss'), min: 0, max: 100, nameTextStyle: axisLabel, axisLabel, splitLine: { show: false } }
-    ],
-    series: [
-      {
-        name: t('seriesOuterRtt'),
-        type: 'line',
-        smooth: true,
-        connectNulls: false,
-        showSymbol: false,
-        lineStyle: { width: 1.8 },
-        itemStyle: { color: isDark ? '#fafafa' : '#18181b' },
-        data: samples.map((s) => (s.l1_outer_state === 0 ? null : Number(s.l1_outer_rtt_ms.toFixed(1)))),
-        markLine: { silent: true, symbol: 'none', data: markLinesLabeled },
-        markArea: plainMarkArea
-      },
-      {
-        name: t('seriesOuterLoss'),
-        type: 'bar',
-        yAxisIndex: 1,
-        itemStyle: { color: 'rgba(239, 68, 68, 0.55)' },
-        data: samples.map((s) => Number((s.l1_outer_loss * 100).toFixed(1)))
-      }
-    ]
-  }, true)
-
-  charts[1].setOption({
-    backgroundColor: 'transparent',
-    title: { text: t('chartL2Title'), left: 8, top: 4, textStyle: { color: titleColor, fontSize: 12.5, fontWeight: 600 } },
-    tooltip: tunnelTooltip,
-    grid: { ...baseGrid, left: 68 },
-    xAxis: { type: 'category', data: times, axisLabel, axisLine, axisPointer: { show: true } },
-    yAxis: {
-      type: 'value',
-      min: -1,
-      max: 1,
-      interval: 1,
-      axisLabel: {
-        color: axisColor,
-        fontSize: 11,
-        margin: 10,
-        formatter: (v: number) => (v === 1 ? t('stOnline') : v === 0 ? t('stOffline') : t('stUnknown'))
-      },
-      splitLine
+  return [
+    {
+      ...animOpt,
+      backgroundColor: 'transparent',
+      title: { text: t('chartL1Title'), left: 8, top: 4, textStyle: { color: titleColor, fontSize: 12.5, fontWeight: 600 } },
+      ...(exportLegend ? { legend: exportLegend } : {}),
+      tooltip,
+      grid: baseGrid,
+      xAxis: { type: 'category', data: times, axisLabel, axisLine, axisPointer: { show: true } },
+      yAxis: [
+        { type: 'value', name: 'RTT (ms)', nameTextStyle: axisLabel, axisLabel, splitLine },
+        { type: 'value', name: t('axisLoss'), min: 0, max: 100, nameTextStyle: axisLabel, axisLabel, splitLine: { show: false } }
+      ],
+      series: [
+        {
+          name: t('seriesOuterRtt'),
+          type: 'line',
+          smooth: true,
+          connectNulls: false,
+          showSymbol: false,
+          lineStyle: { width: 1.8 },
+          itemStyle: { color: isDark ? '#fafafa' : '#18181b' },
+          data: samples.map((s) => (s.l1_outer_state === 0 ? null : Number(s.l1_outer_rtt_ms.toFixed(1)))),
+          markLine: { silent: true, symbol: 'none', data: markLinesLabeled },
+          markArea: plainMarkArea
+        },
+        {
+          name: t('seriesOuterLoss'),
+          type: 'bar',
+          yAxisIndex: 1,
+          itemStyle: { color: 'rgba(239, 68, 68, 0.55)' },
+          data: samples.map((s) => Number((s.l1_outer_loss * 100).toFixed(1)))
+        }
+      ]
     },
-    series: [
-      {
-        name: 'IKE SA',
-        type: 'line',
-        step: 'end',
-        showSymbol: true,
-        lineStyle: { width: 2 },
-        areaStyle: { color: isDark ? 'rgba(16, 185, 129, 0.10)' : 'rgba(16, 185, 129, 0.08)' },
-        itemStyle: { color: '#10b981' },
-        data: samples.map((s) => ({
-          value: s.l2_ike_state,
-          symbolSize: s.l2_ike_state === 0 ? 7 : 0,
-          itemStyle: s.l2_ike_state === 0 ? { color: '#ef4444' } : undefined
-        })),
-        markLine: { silent: true, symbol: 'none', data: markLinesPlain },
-        markArea: labeledMarkArea
+    {
+      ...animOpt,
+      backgroundColor: 'transparent',
+      title: { text: t('chartL2Title'), left: 8, top: 4, textStyle: { color: titleColor, fontSize: 12.5, fontWeight: 600 } },
+      ...(exportLegend ? { legend: exportLegend } : {}),
+      tooltip: tunnelTooltip,
+      grid: { ...baseGrid, left: 68 },
+      xAxis: { type: 'category', data: times, axisLabel, axisLine, axisPointer: { show: true } },
+      yAxis: {
+        type: 'value',
+        min: -1,
+        max: 1,
+        interval: 1,
+        axisLabel: {
+          color: axisColor,
+          fontSize: 11,
+          margin: 10,
+          formatter: (v: number) => (v === 1 ? t('stOnline') : v === 0 ? t('stOffline') : t('stUnknown'))
+        },
+        splitLine
       },
-      {
-        name: 'IPsec SA',
-        type: 'line',
-        step: 'end',
-        showSymbol: true,
-        lineStyle: { width: 1.8, type: 'dashed' },
-        itemStyle: { color: '#0284c7' },
-        data: samples.map((s) => ({
-          value: s.l2_child_state,
-          symbolSize: s.l2_child_state === 0 ? 7 : 0,
-          itemStyle: s.l2_child_state === 0 ? { color: '#ef4444' } : undefined
-        }))
-      }
-    ]
-  }, true)
+      series: [
+        {
+          name: 'IKE SA',
+          type: 'line',
+          step: 'end',
+          showSymbol: true,
+          lineStyle: { width: 2 },
+          areaStyle: { color: isDark ? 'rgba(16, 185, 129, 0.10)' : 'rgba(16, 185, 129, 0.08)' },
+          itemStyle: { color: '#10b981' },
+          data: samples.map((s) => ({
+            value: s.l2_ike_state,
+            symbolSize: s.l2_ike_state === 0 ? 7 : 0,
+            itemStyle: s.l2_ike_state === 0 ? { color: '#ef4444' } : undefined
+          })),
+          markLine: { silent: true, symbol: 'none', data: markLinesPlain },
+          markArea: labeledMarkArea
+        },
+        {
+          name: 'IPsec SA',
+          type: 'line',
+          step: 'end',
+          showSymbol: true,
+          lineStyle: { width: 1.8, type: 'dashed' },
+          itemStyle: { color: '#0284c7' },
+          data: samples.map((s) => ({
+            value: s.l2_child_state,
+            symbolSize: s.l2_child_state === 0 ? 7 : 0,
+            itemStyle: s.l2_child_state === 0 ? { color: '#ef4444' } : undefined
+          }))
+        }
+      ]
+    },
+    {
+      ...animOpt,
+      backgroundColor: 'transparent',
+      title: { text: t('chartL3Title'), left: 8, top: 4, textStyle: { color: titleColor, fontSize: 12.5, fontWeight: 600 } },
+      ...(exportLegend ? { legend: exportLegend } : {}),
+      tooltip,
+      grid: baseGrid,
+      xAxis: { type: 'category', data: times, axisLabel, axisLine, axisPointer: { show: true } },
+      yAxis: [
+        { type: 'value', name: t('axisBw'), nameTextStyle: axisLabel, axisLabel, splitLine },
+        { type: 'value', name: t('axisErrs'), minInterval: 1, nameTextStyle: axisLabel, axisLabel, splitLine: { show: false } }
+      ],
+      series: [
+        {
+          name: t('seriesRxBw'),
+          type: 'line',
+          smooth: true,
+          showSymbol: false,
+          lineStyle: { width: 1.8 },
+          areaStyle: { opacity: isDark ? 0.14 : 0.08 },
+          itemStyle: { color: '#10b981' },
+          data: samples.map((s) => Number((s.l3_rx_bps / 1_000_000).toFixed(2))),
+          markLine: { silent: true, symbol: 'none', data: markLinesPlain },
+          markArea: plainMarkArea
+        },
+        {
+          name: t('seriesTxBw'),
+          type: 'line',
+          smooth: true,
+          showSymbol: false,
+          lineStyle: { width: 1.8 },
+          areaStyle: { opacity: isDark ? 0.1 : 0.06 },
+          itemStyle: { color: isDark ? '#71717a' : '#3f3f46' },
+          data: samples.map((s) => Number((s.l3_tx_bps / 1_000_000).toFixed(2)))
+        },
+        {
+          name: t('seriesDropErr'),
+          type: 'bar',
+          yAxisIndex: 1,
+          itemStyle: { color: '#f59e0b' },
+          data: samples.map((s) => s.l3_xfrm_err_delta + s.l3_nft_drop_delta)
+        }
+      ]
+    },
+    {
+      ...animOpt,
+      backgroundColor: 'transparent',
+      title: { text: t('chartL4Title'), left: 8, top: 4, textStyle: { color: titleColor, fontSize: 12.5, fontWeight: 600 } },
+      ...(exportLegend ? { legend: exportLegend } : {}),
+      tooltip,
+      grid: baseGrid,
+      xAxis: { type: 'category', data: times, axisLabel, axisLine, axisPointer: { show: true } },
+      yAxis: [
+        { type: 'value', name: 'RTT (ms)', nameTextStyle: axisLabel, axisLabel, splitLine },
+        { type: 'value', name: t('axisLoss'), min: 0, max: 100, nameTextStyle: axisLabel, axisLabel, splitLine: { show: false } }
+      ],
+      series: [
+        {
+          name: t('seriesUdpRtt'),
+          type: 'line',
+          smooth: true,
+          connectNulls: false,
+          showSymbol: false,
+          lineStyle: { width: 1.8 },
+          itemStyle: { color: '#10b981' },
+          data: samples.map((s) => (s.l4_udp_state <= 0 ? null : Number(s.l4_udp_rtt_ms.toFixed(1)))),
+          markLine: { silent: true, symbol: 'none', data: markLinesPlain },
+          markArea: plainMarkArea
+        },
+        {
+          name: t('seriesUdpP95'),
+          type: 'line',
+          smooth: true,
+          connectNulls: false,
+          showSymbol: false,
+          lineStyle: { type: 'dotted', width: 1.6 },
+          itemStyle: { color: '#d97706' },
+          data: samples.map((s) => (s.l4_udp_state <= 0 ? null : Number(s.l4_udp_p95_ms.toFixed(1))))
+        },
+        {
+          name: t('seriesUdpLoss'),
+          type: 'bar',
+          yAxisIndex: 1,
+          itemStyle: { color: 'rgba(239, 68, 68, 0.55)' },
+          data: samples.map((s) => Number((s.l4_udp_loss * 100).toFixed(1)))
+        }
+      ]
+    }
+  ]
+}
 
-  charts[2].setOption({
-    backgroundColor: 'transparent',
-    title: { text: t('chartL3Title'), left: 8, top: 4, textStyle: { color: titleColor, fontSize: 12.5, fontWeight: 600 } },
-    tooltip,
-    grid: baseGrid,
-    xAxis: { type: 'category', data: times, axisLabel, axisLine, axisPointer: { show: true } },
-    yAxis: [
-      { type: 'value', name: t('axisBw'), nameTextStyle: axisLabel, axisLabel, splitLine },
-      { type: 'value', name: t('axisErrs'), minInterval: 1, nameTextStyle: axisLabel, axisLabel, splitLine: { show: false } }
-    ],
-    series: [
-      {
-        name: t('seriesRxBw'),
-        type: 'line',
-        smooth: true,
-        showSymbol: false,
-        lineStyle: { width: 1.8 },
-        areaStyle: { opacity: isDark ? 0.14 : 0.08 },
-        itemStyle: { color: '#10b981' },
-        data: samples.map((s) => Number((s.l3_rx_bps / 1_000_000).toFixed(2))),
-        markLine: { silent: true, symbol: 'none', data: markLinesPlain },
-        markArea: plainMarkArea
-      },
-      {
-        name: t('seriesTxBw'),
-        type: 'line',
-        smooth: true,
-        showSymbol: false,
-        lineStyle: { width: 1.8 },
-        areaStyle: { opacity: isDark ? 0.1 : 0.06 },
-        itemStyle: { color: isDark ? '#71717a' : '#3f3f46' },
-        data: samples.map((s) => Number((s.l3_tx_bps / 1_000_000).toFixed(2)))
-      },
-      {
-        name: t('seriesDropErr'),
-        type: 'bar',
-        yAxisIndex: 1,
-        itemStyle: { color: '#f59e0b' },
-        data: samples.map((s) => s.l3_xfrm_err_delta + s.l3_nft_drop_delta)
+function renderCharts() {
+  if (charts.length !== 4) return
+  const samples = props.samples || []
+  if (samples.length) {
+    if (props.focusTsMs && props.focusTsMs > 0) {
+      let best = samples[0]
+      let bestDiff = Math.abs(samples[0].ts_ms - props.focusTsMs)
+      for (const s of samples) {
+        const d = Math.abs(s.ts_ms - props.focusTsMs)
+        if (d < bestDiff) {
+          bestDiff = d
+          best = s
+        }
       }
-    ]
-  }, true)
+      hovered.value = best
+    } else {
+      hovered.value = samples[samples.length - 1]
+    }
+  } else {
+    hovered.value = null
+  }
 
-  charts[3].setOption({
-    backgroundColor: 'transparent',
-    title: { text: t('chartL4Title'), left: 8, top: 4, textStyle: { color: titleColor, fontSize: 12.5, fontWeight: 600 } },
-    tooltip,
-    grid: baseGrid,
-    xAxis: { type: 'category', data: times, axisLabel, axisLine, axisPointer: { show: true } },
-    yAxis: [
-      { type: 'value', name: 'RTT (ms)', nameTextStyle: axisLabel, axisLabel, splitLine },
-      { type: 'value', name: t('axisLoss'), min: 0, max: 100, nameTextStyle: axisLabel, axisLabel, splitLine: { show: false } }
-    ],
-    series: [
-      {
-        name: t('seriesUdpRtt'),
-        type: 'line',
-        smooth: true,
-        connectNulls: false,
-        showSymbol: false,
-        lineStyle: { width: 1.8 },
-        itemStyle: { color: '#10b981' },
-        data: samples.map((s) => (s.l4_udp_state <= 0 ? null : Number(s.l4_udp_rtt_ms.toFixed(1)))),
-        markLine: { silent: true, symbol: 'none', data: markLinesPlain },
-        markArea: plainMarkArea
-      },
-      {
-        name: t('seriesUdpP95'),
-        type: 'line',
-        smooth: true,
-        connectNulls: false,
-        showSymbol: false,
-        lineStyle: { type: 'dotted', width: 1.6 },
-        itemStyle: { color: '#d97706' },
-        data: samples.map((s) => (s.l4_udp_state <= 0 ? null : Number(s.l4_udp_p95_ms.toFixed(1))))
-      },
-      {
-        name: t('seriesUdpLoss'),
-        type: 'bar',
-        yAxisIndex: 1,
-        itemStyle: { color: 'rgba(239, 68, 68, 0.55)' },
-        data: samples.map((s) => Number((s.l4_udp_loss * 100).toFixed(1)))
-      }
-    ]
-  }, true)
+  const opts = buildFourOptions(theme.value === 'dark', false)
+  for (let i = 0; i < 4; i++) {
+    charts[i].setOption(opts[i], true)
+  }
 
   if (samples.length > 0) {
     nextTick(() => handleResize())
   }
 }
+
+function exportChartImages(): string[] {
+  if (!props.samples?.length) return []
+  const opts = buildFourOptions(false, true)
+  const container = document.createElement('div')
+  container.style.cssText = 'position:fixed;left:-10000px;top:0;width:960px;height:215px;pointer-events:none;opacity:0;'
+  document.body.appendChild(container)
+  const images: string[] = []
+  try {
+    for (const opt of opts) {
+      const tmp = echarts.init(container, undefined, { renderer: 'canvas', width: 960, height: 215 })
+      try {
+        tmp.setOption(opt, true)
+        images.push(tmp.getDataURL({ type: 'png', pixelRatio: 2, backgroundColor: '#ffffff' }))
+      } finally {
+        tmp.dispose()
+      }
+    }
+  } finally {
+    container.remove()
+  }
+  return images
+}
+
+defineExpose({ exportChartImages })
 
 function handleResize() {
   for (const ch of charts) ch.resize()

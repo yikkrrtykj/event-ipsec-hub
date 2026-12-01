@@ -1,7 +1,9 @@
 package failover
 
 import (
+	"fmt"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -36,6 +38,9 @@ func TestAutoFailoverLocksBackupAndRequiresManualFailback(t *testing.T) {
 	rej, _ := ctrl.ConfirmFailback("ops-a", true, false, 250)
 	if rej["status"] != "STOP" || rej["action"] != "REJECT_HOLD_NOT_MET" {
 		t.Fatalf("expected REJECT_HOLD_NOT_MET, got %v", rej)
+	}
+	if strings.Contains(fmt.Sprint(rej["detail"]), "--force") {
+		t.Fatalf("expected REJECT_HOLD_NOT_MET detail without CLI --force jargon, got %v", rej["detail"])
 	}
 
 	r5, _ := ctrl.Evaluate(true, true, 381, "")

@@ -1,8 +1,10 @@
 <script setup lang="ts">
 import { onBeforeUnmount, onMounted, ref, watch } from 'vue'
-import { RefreshCw, ArrowRight } from 'lucide-vue-next'
+import { RefreshCw, ArrowRight, FileText } from 'lucide-vue-next'
 import { api, fmtDateTime, type SyncedTimelineResponse } from '../api'
 import { causeLabel, causeSummary, t } from '../i18n'
+import { toast } from '../toast'
+import { openEvidenceReport } from '../utils/evidenceReport'
 import SyncedFourLayerCharts from '../components/SyncedFourLayerCharts.vue'
 
 const props = defineProps<{ initialSite?: string; focusTsMs?: number | null }>()
@@ -14,6 +16,8 @@ const minutes = ref(60)
 const activeFocusTs = ref<number | null>(props.focusTsMs ?? null)
 const autoRefreshSec = ref(15)
 const timeline = ref<SyncedTimelineResponse | null>(null)
+const overviewData = ref<any>(null)
+const chartsRef = ref<InstanceType<typeof SyncedFourLayerCharts> | null>(null)
 const errMsg = ref('')
 const failoverMode = ref('')
 const collectError = ref('')
@@ -23,6 +27,7 @@ let timer: number | null = null
 async function loadSites() {
   try {
     const ov = await api<any>('/api/v1/overview')
+    overviewData.value = ov
     failoverMode.value = ov.failover?.mode || ''
     collectError.value = ov.collect_error || ''
     const ids: string[] = (ov.sites || []).map((r: any) => r.sample.site_id)
@@ -51,12 +56,29 @@ async function load() {
     ])
     timeline.value = tl
     if (ov) {
+      overviewData.value = ov
       failoverMode.value = ov.failover?.mode || ''
       collectError.value = ov.collect_error || ''
     }
   } catch (e: any) {
     errMsg.value = e.message
   }
+}
+
+function exportReport() {
+  if (!timeline.value || !timeline.value.samples.length) {
+    toast.error(t('reportNoSamples'))
+    return
+  }
+  const chartImages = chartsRef.value?.exportChartImages() || []
+  const res = openEvidenceReport({
+    siteId: site.value,
+    timeline: timeline.value,
+    overview: overviewData.value,
+    chartImages,
+    focusTsMs: activeFocusTs.value
+  })
+  toast.success(res === 'opened' ? t('msgReportOpened') : t('msgReportDownloaded'))
 }
 
 function resetTimer() {
@@ -135,6 +157,15 @@ onBeforeUnmount(() => {
           <RefreshCw :size="14" :stroke-width="1.75" />
           {{ t('refresh') }}
         </button>
+
+        <button
+          class="btn btn-primary"
+          :disabled="!timeline || !timeline.samples.length"
+          @click="exportReport"
+        >
+          <FileText :size="14" :stroke-width="1.75" />
+          {{ t('btnExportReport') }}
+        </button>
       </div>
     </div>
 
@@ -182,6 +213,7 @@ onBeforeUnmount(() => {
       </div>
 
       <SyncedFourLayerCharts
+        ref="chartsRef"
         :samples="timeline.samples"
         :events="timeline.events"
         :focus-ts-ms="activeFocusTs"

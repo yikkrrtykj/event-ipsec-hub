@@ -233,6 +233,10 @@ const dict: Record<Lang, Record<string, string>> = {
     aclAccept: '放行 (ACCEPT)',
     aclAllCidrs: '全部站点网段',
     aclDefaultIsolateNote: '单站点或未列出的站点之间默认隔离丢弃；仅放行上表明确配对的网段互访。',
+    btnExportReport: '导出定责报告',
+    msgReportOpened: '已打开定责报告页面，可直接点击「打印 / 另存为 PDF」或下载 HTML 存档。',
+    msgReportDownloaded: '已下载定责报告 HTML 文件，双击打开即可查看或另存为 PDF。',
+    reportNoSamples: '当前时间窗口暂无监控数据，无法生成定责报告。',
 
     // SitesConfigView
     tabVisual: '可视化配置',
@@ -453,9 +457,17 @@ const dict: Record<Lang, Record<string, string>> = {
     btnCancel: '取消',
     haGuideToggleShow: '查看双机热备 + 山石防火墙配置说明',
     haGuideToggleHide: '收起双机热备配置说明',
-    haGuideText1: '1. 两台服务器如何配置：主 VPS（A）与备 VPS（B）各自独立安装一套 ipsecvpn，使用各自公网 IP 与互不重叠的 /30 隧道口地址（例如主机配 169.254.201.0/30，备机配 169.254.202.0/30），对端网段与互通策略保持一致。',
+    haGuideText1: '1. 双网关怎么搭配：主网关（A）可选用腾讯云官方 VPN 网关或一台主用云服务器跑 ipsecvpn，备网关（B）在另一台独立云主机部署 ipsecvpn；两边使用各自公网 IP 与互不重叠的 /30 隧道口地址（例如主网关配 169.254.201.0/30，备网关配 169.254.202.0/30），对端网段与互通策略保持一致。',
     haGuideText2: '2. 对端山石防火墙热备：在山石侧同时建两条隧道与两条静态路由——tunnel1 连主机 A（路由优先级 10，绑定探测主口 .1），tunnel2 连备机 B（优先级 20）。平时双隧道同时连通，流量优先走主线。',
     haGuideText3: '3. 角色标签与切换操作：右上角「设为主网关 / 设为备网关」是本台机器的身份标记。主线异常时在主机点「切换至备路」并拉 down 本端 XFRM 口，可强制让山石切流向备机，并锁定防止来回闪断震荡。',
+    failoverSingleNodeTip: '单机提示：若当前仅部署了 1 台网关服务器，请勿点击「切换至备路」（勾选关闭本端 XFRM 通道后会主动断开唯一隧道）。本页仅用于双网关主备切换或演练。',
+    confirmForceFailbackTitle: '尚未完成 180 秒自动观察期，是否立即强制回切主路？',
+    confirmForceFailbackDesc: '锁定备路后，系统默认等待主路连续稳定 180 秒才允许常规回切。如果你已确认主线路恢复正常、需要现在立刻重新启用本机通道，请直接点击下方按钮立即回切。',
+    confirmForceUnhealthyDesc: '当前尚未检测到主路健康恢复。仅在已人工确认主链路正常、需要应急恢复本机通道时使用强制回切。',
+    btnForceFailbackNow: '立即强制回切主路',
+    errSwitchBackupUnhealthy: '备路当前不健康，系统已拒绝切换至备路。',
+    historyForcedTag: '强制回切',
+    historyOperatorFmt: '操作人：{op}',
 
     // AlertsView
     feishuTitle: '飞书通知',
@@ -713,6 +725,10 @@ const dict: Record<Lang, Record<string, string>> = {
     aclAccept: 'ACCEPT',
     aclAllCidrs: 'All site CIDRs',
     aclDefaultIsolateNote: 'In single-site mode or for unlisted pairs, inter-site forwarding is dropped by default; only paired rules above are allowed.',
+    btnExportReport: 'Export Evidence Report',
+    msgReportOpened: 'Evidence report opened. Use Print / Save as PDF or Download HTML.',
+    msgReportDownloaded: 'Evidence report HTML downloaded. Open it in a browser to view or save as PDF.',
+    reportNoSamples: 'No telemetry samples in this window to export.',
 
     // SitesConfigView
     tabVisual: 'Visual Form',
@@ -933,9 +949,17 @@ const dict: Record<Lang, Record<string, string>> = {
     btnCancel: 'Cancel',
     haGuideToggleShow: 'Show Dual-Hub HA & Hillstone Setup Guide',
     haGuideToggleHide: 'Hide Dual-Hub HA Setup Guide',
-    haGuideText1: '1. Dual-Hub Setup: Deploy ipsecvpn on Primary VPS A and Backup VPS B independently with their own public IPs and separate /30 tunnel subnets (e.g. .201.0/30 vs .202.0/30), keeping peer CIDRs and policies aligned.',
+    haGuideText1: '1. Dual-Hub Architecture: Primary A can be a managed Cloud VPN Gateway (e.g. Tencent Cloud VPN) or a primary cloud server running ipsecvpn, while Backup B runs ipsecvpn on an independent host with separate /30 tunnel subnets (e.g. .201.0/30 vs .202.0/30) and matching peer CIDRs/policies.',
     haGuideText2: '2. Peer Firewall Hot Standby: Create two tunnels and two static routes on Hillstone—tunnel1 to Primary A (Metric 10, NQA track .1) and tunnel2 to Backup B (Metric 20). Both tunnels remain UP simultaneously.',
     haGuideText3: '3. Role Tag & Shutdown Gate: Primary/Backup Gateway labels which host you are viewing. Locking backup on A brings its XFRM interface down so peer routing shifts cleanly to B without flapping.',
+    failoverSingleNodeTip: 'Standalone Notice: If only 1 gateway server is deployed, do not click "Switch to Backup" (shutting down local XFRM interfaces drops your only tunnel). Use this page for dual-gateway HA failover or drills.',
+    confirmForceFailbackTitle: '180s Observation Period Not Completed — Force Failback Now?',
+    confirmForceFailbackDesc: 'After locking backup, normal failback waits for 180s of continuous primary health checks. If you have confirmed the primary path is healthy and want to restore this gateway immediately, click Force Failback Now below.',
+    confirmForceUnhealthyDesc: 'Primary health has not been verified yet. Force failback only if you have manually confirmed the primary link is ready.',
+    btnForceFailbackNow: 'Force Failback Now',
+    errSwitchBackupUnhealthy: 'Backup path is unhealthy; switch to backup was rejected.',
+    historyForcedTag: 'Forced',
+    historyOperatorFmt: 'By: {op}',
 
     // AlertsView
     feishuTitle: 'Feishu Webhook',
@@ -1187,5 +1211,47 @@ export function alertMetricMeta(metric: string): AlertMetricMeta {
       return { label: isEn ? 'Rekeys in 10 min' : '10 分钟重协商次数', unit: isEn ? 'times' : '次', isPercent: false, isBinaryState: false }
     default:
       return { label: metric, unit: '', isPercent: false, isBinaryState: false }
+  }
+}
+
+export function failoverEventLabel(ev: string): string {
+  const isEn = lang.value === 'en'
+  const zh: Record<string, string> = {
+    MANUAL_SWITCH_TO_BACKUP: '手动切换至备路',
+    MANUAL_FAILBACK_TO_PRIMARY: '人工确认回切主路',
+    AUTO_SWITCH_TO_BACKUP: '自动切换至备路',
+    PRIMARY_RECOVERY_READY: '主路观察期达标',
+    HUB_ROLE_UPDATED: '修改网关主备角色',
+    ALERT_BOTH_UNHEALTHY: '主备双路异常'
+  }
+  const en: Record<string, string> = {
+    MANUAL_SWITCH_TO_BACKUP: 'Manual Switch to Backup',
+    MANUAL_FAILBACK_TO_PRIMARY: 'Manual Failback to Primary',
+    AUTO_SWITCH_TO_BACKUP: 'Auto Switch to Backup',
+    PRIMARY_RECOVERY_READY: 'Primary Ready for Failback',
+    HUB_ROLE_UPDATED: 'Hub Role Updated',
+    ALERT_BOTH_UNHEALTHY: 'Both Paths Unhealthy'
+  }
+  return (isEn ? en[ev] : zh[ev]) || ev || '-'
+}
+
+export function layerLabel(layer: string): string {
+  switch (layer) {
+    case 'L1':
+      return t('layerL1')
+    case 'L2':
+      return t('layerL2')
+    case 'L3':
+      return t('layerL3')
+    case 'L4':
+      return t('layerL4')
+    case 'FAILOVER':
+      return t('layerFailover')
+    case 'OPS':
+      return t('layerOps')
+    case 'ALERT':
+      return t('layerAlert')
+    default:
+      return layer || '-'
   }
 }

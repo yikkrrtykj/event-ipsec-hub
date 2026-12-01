@@ -390,7 +390,7 @@ func (c *Controller) ConfirmFailback(operator string, primaryHealthy, force bool
 		return map[string]any{
 			"status": "STOP",
 			"action": "REJECT_UNHEALTHY_PRIMARY",
-			"detail": "Primary path is not verified healthy; pass --force only in an emergency.",
+			"detail": "Primary path is not verified healthy yet; confirm forced failback only after checking connectivity.",
 			"state":  c.State,
 		}, nil
 	}
@@ -398,7 +398,7 @@ func (c *Controller) ConfirmFailback(operator string, primaryHealthy, force bool
 		return map[string]any{
 			"status": "STOP",
 			"action": "REJECT_HOLD_NOT_MET",
-			"detail": "Primary recovery hold period has not completed; wait or pass --force.",
+			"detail": "Primary recovery 180s observation window has not completed; confirm forced failback to restore immediately.",
 			"state":  c.State,
 		}, nil
 	}

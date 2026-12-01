@@ -1,5 +1,7 @@
 export interface ApiError extends Error {
   status?: number
+  action?: string
+  payload?: any
 }
 
 export async function api<T = any>(url: string, options: RequestInit = {}): Promise<T> {
@@ -22,6 +24,8 @@ export async function api<T = any>(url: string, options: RequestInit = {}): Prom
   if (!resp.ok) {
     const err = new Error(data.error || data.detail || `HTTP ${resp.status}`) as ApiError
     err.status = resp.status
+    err.action = typeof data.action === 'string' ? data.action : undefined
+    err.payload = data
     throw err
   }
   return data as T

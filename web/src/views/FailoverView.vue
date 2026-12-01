@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { onMounted, ref } from 'vue'
 import { api, fmtDateTime } from '../api'
-import { failoverModeLabel, t } from '../i18n'
+import { failoverEventLabel, failoverModeLabel, t } from '../i18n'
 import { toast } from '../toast'
 import StatusDot from '../components/StatusDot.vue'
 
@@ -13,6 +13,8 @@ const applyGate = ref(true)
 const force = ref(false)
 const busy = ref(false)
 const confirmSwitchOpen = ref(false)
+const confirmForceFailbackOpen = ref(false)
+const confirmForceFailbackReason = ref<'hold' | 'unhealthy'>('hold')
 const showHaGuide = ref(false)
 const errMsg = ref('')
 
@@ -28,6 +30,7 @@ async function load() {
 
 function requestSwitchBackup() {
   if (busy.value || state.value?.mode === 'BACKUP_LOCKED') return
+  confirmForceFailbackOpen.value = false
   confirmSwitchOpen.value = true
 }
 
@@ -44,29 +47,41 @@ async function switchBackup() {
     toast.success(t('msgSwitchedBackup'))
     emit('updated')
   } catch (e: any) {
-    errMsg.value = e.message
-    toast.error(e.message)
+    const msg = e.action === 'REJECT_UNHEALTHY_BACKUP' ? t('errSwitchBackupUnhealthy') : e.message
+    errMsg.value = msg
+    toast.error(msg)
   } finally {
     busy.value = false
   }
 }
 
-async function failback() {
+async function failback(forceOverride?: boolean) {
   if (busy.value || state.value?.mode === 'PRIMARY_ACTIVE') return
+  const useForce = typeof forceOverride === 'boolean' ? forceOverride : force.value
+  confirmSwitchOpen.value = false
+  confirmForceFailbackOpen.value = false
   busy.value = true
   errMsg.value = ''
   try {
     const res = await api('/api/v1/failover/failback', {
       method: 'POST',
-      body: JSON.stringify({ force: force.value, apply_gate: applyGate.value })
+      body: JSON.stringify({ force: useForce, apply_gate: applyGate.value })
     })
     state.value = res.state
     force.value = false
     toast.success(t('msgFailbackDone'))
     emit('updated')
   } catch (e: any) {
-    errMsg.value = e.message
-    toast.error(e.message)
+    if (e.action === 'REJECT_HOLD_NOT_MET') {
+      confirmForceFailbackReason.value = 'hold'
+      confirmForceFailbackOpen.value = true
+    } else if (e.action === 'REJECT_UNHEALTHY_PRIMARY') {
+      confirmForceFailbackReason.value = 'unhealthy'
+      confirmForceFailbackOpen.value = true
+    } else {
+      errMsg.value = e.message
+      toast.error(e.message)
+    }
   } finally {
     busy.value = false
   }
@@ -94,11 +109,20 @@ async function setRole(role: string) {
   }
 }
 
+function formatEndpointLabel(val?: string): string {
+  if (!val) return ''
+  if (val === 'primary') return t('gatewayPrimary')
+  if (val === 'backup') return t('gatewayBackup')
+  return failoverModeLabel(val)
+}
+
 function summarizeHistory(h: any): string {
   const parts: string[] = []
-  if (h.from || h.to) parts.push(`${failoverModeLabel(h.from)} → ${failoverModeLabel(h.to)}`)
+  if (h.from || h.to) parts.push(`${formatEndpointLabel(h.from)} → ${formatEndpointLabel(h.to)}`)
   if (h.role) parts.push(h.role === 'backup' ? t('gatewayBackup') : t('gatewayPrimary'))
   if (h.reason) parts.push(h.reason)
+  if (h.forced) parts.push(t('historyForcedTag'))
+  if (h.operator) parts.push(t('historyOperatorFmt', { op: h.operator }))
   if (h.gate_applied) parts.push('XFRM Gate')
   return parts.join(' · ') || '-'
 }
@@ -110,6 +134,9 @@ onMounted(load)
   <div>
     <div class="page-header">
       <h2 class="page-title">{{ t('navFailover') }}</h2>
+    </div>
+    <div class="alert-banner alert-unknown" style="font-size: 12.5px; line-height: 1.55;">
+      {{ t('failoverSingleNodeTip') }}
     </div>
     <div v-if="errMsg" class="alert-banner alert-critical">{{ errMsg }}</div>
 
@@ -181,7 +208,7 @@ onMounted(load)
         <button
           class="btn btn-ok"
           :disabled="busy || state?.mode === 'PRIMARY_ACTIVE'"
-          @click="failback"
+          @click="failback()"
         >
           {{ state?.mode === 'PRIMARY_ACTIVE' ? t('alreadyPrimaryActive') : t('btnFailback') }}
         </button>
@@ -195,6 +222,17 @@ onMounted(load)
         <div class="row" style="gap: 8px;">
           <button class="btn btn-danger-solid btn-sm" :disabled="busy" @click="switchBackup">{{ t('btnConfirmSwitch') }}</button>
           <button class="btn btn-secondary btn-sm" :disabled="busy" @click="confirmSwitchOpen = false">{{ t('btnCancel') }}</button>
+        </div>
+      </div>
+
+      <div v-if="confirmForceFailbackOpen" class="alert-banner alert-warn" style="margin-top: 14px; margin-bottom: 0;">
+        <div style="font-weight: 600; margin-bottom: 4px;">{{ t('confirmForceFailbackTitle') }}</div>
+        <div style="font-size: 12.5px; margin-bottom: 10px;">
+          {{ confirmForceFailbackReason === 'unhealthy' ? t('confirmForceUnhealthyDesc') : t('confirmForceFailbackDesc') }}
+        </div>
+        <div class="row" style="gap: 8px;">
+          <button class="btn btn-ok btn-sm" :disabled="busy" @click="failback(true)">{{ t('btnForceFailbackNow') }}</button>
+          <button class="btn btn-secondary btn-sm" :disabled="busy" @click="confirmForceFailbackOpen = false">{{ t('btnCancel') }}</button>
         </div>
       </div>
     </div>
@@ -227,7 +265,7 @@ onMounted(load)
         <tbody>
           <tr v-for="(h, i) in state.history.slice().reverse()" :key="i">
             <td class="muted">{{ fmtDateTime(Math.round((h.at || 0) * 1000)) }}</td>
-            <td><span class="code-chip">{{ h.event }}</span></td>
+            <td><span class="code-chip" :title="h.event">{{ failoverEventLabel(h.event) }}</span></td>
             <td>{{ summarizeHistory(h) }}</td>
           </tr>
         </tbody>
