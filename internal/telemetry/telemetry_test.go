@@ -81,6 +81,48 @@ func TestFaultTreeDiagnosesAllSevenRootCauses(t *testing.T) {
 	if d := Diagnose(sUnk, nil); d.Code != CauseObservationUnverified || d.Severity != "unknown" {
 		t.Fatalf("expected OBSERVATION_UNVERIFIED, got %+v", d)
 	}
+
+	// 8. L1 outer high latency spike (0% loss, >= 200ms) -> ISP_OUTER_DEGRADED warning
+	sL1Lat := base
+	sL1Lat.L1OuterRTTMs = 240
+	sL1Lat.L4UDPRTTMs = 245
+	sL1Lat.L4UDPP95Ms = 250
+	if d := Diagnose(sL1Lat, nil); d.Code != CauseISPOuterDegraded || d.Severity != "warning" || d.LayerFault != "L1_OUTER" {
+		t.Fatalf("expected L1 latency spike -> ISP_OUTER_DEGRADED warning, got %+v", d)
+	}
+
+	// 9. L4 high jitter (P95 - avg >= 50ms) with clean L1 -> TUNNEL_LATENCY_JITTER_DEGRADED
+	sJitter := base
+	sJitter.L4UDPRTTMs = 35
+	sJitter.L4UDPP95Ms = 105
+	if d := Diagnose(sJitter, nil); d.Code != CauseTunnelLatencyJitter || d.Severity != "warning" || d.LayerFault != "L4_UDP" {
+		t.Fatalf("expected L4 jitter spike -> TUNNEL_LATENCY_JITTER_DEGRADED, got %+v", d)
+	}
+
+	// 10. L4 tunnel RTT overhead >= 100ms over clean L1 -> TUNNEL_LATENCY_JITTER_DEGRADED
+	sOverhead := base
+	sOverhead.L1OuterRTTMs = 20
+	sOverhead.L4UDPRTTMs = 140
+	sOverhead.L4UDPP95Ms = 150
+	if d := Diagnose(sOverhead, nil); d.Code != CauseTunnelLatencyJitter || d.Severity != "warning" {
+		t.Fatalf("expected L4 overhead spike -> TUNNEL_LATENCY_JITTER_DEGRADED, got %+v", d)
+	}
+
+	// 11. SummarizeWindow picks peak severity/metrics and appends degraded ratio evidence
+	win := SummarizeWindow([]storage.MetricSample{base, sJitter, base}, nil)
+	if win.Code != CauseTunnelLatencyJitter {
+		t.Fatalf("expected SummarizeWindow to catch jitter spike, got %+v", win)
+	}
+	foundSummary := false
+	for _, ev := range win.Evidence {
+		if strings.Contains(ev, "degraded=1/3") && strings.Contains(ev, "peak_jitter=70.0ms") {
+			foundSummary = true
+			break
+		}
+	}
+	if !foundSummary {
+		t.Fatalf("expected window summary evidence in SummarizeWindow, got %+v", win.Evidence)
+	}
 }
 
 func TestUDPFrameWireFormatAndRoundTrip(t *testing.T) {

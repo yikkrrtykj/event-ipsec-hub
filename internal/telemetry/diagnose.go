@@ -18,11 +18,34 @@ const (
 	CauseISPOuterDegraded          = "ISP_OUTER_DEGRADED"
 	CauseIPsecSAEvent              = "IPSEC_SA_EVENT"
 	CauseTunnelBlackholeAsymmetric = "TUNNEL_BLACKHOLE_OR_ASYMMETRIC"
+	CauseTunnelLatencyJitter       = "TUNNEL_LATENCY_JITTER_DEGRADED"
 	CauseXFRMCryptoOrMTUDrop       = "XFRM_CRYPTO_OR_MTU_DROP"
 	CauseACLPolicyDrop             = "ACL_POLICY_DROP"
 	CauseVPNHealthyAppSuspect      = "VPN_HEALTHY_APP_SUSPECT"
 	CauseObservationUnverified     = "OBSERVATION_UNVERIFIED"
 )
+
+// Default latency and jitter thresholds for esports/live-broadcast sensitivity.
+const (
+	OuterHighRTTMs       = 200.0
+	UDPPeakLossRatio     = 0.05
+	UDPHighRTTMs         = 200.0
+	UDPHighP95Ms         = 250.0
+	UDPHighJitterMs      = 50.0
+	TunnelOverheadHighMs = 100.0
+)
+
+// SampleJitterMs returns the non-negative tail-latency spread (P95 - avg RTT) when both are populated.
+func SampleJitterMs(sample storage.MetricSample) float64 {
+	if sample.L4UDPState != StateUp || sample.L4UDPP95Ms <= 0 || sample.L4UDPRTTMs <= 0 {
+		return 0
+	}
+	j := sample.L4UDPP95Ms - sample.L4UDPRTTMs
+	if j < 0 {
+		return 0
+	}
+	return j
+}
 
 // DiagnosisResult explains why a site/tunnel degraded at a specific timestamp or window.
 type DiagnosisResult struct {
@@ -75,28 +98,48 @@ func Diagnose(sample storage.MetricSample, recentEvents []storage.TimelineEvent)
 		}
 	}
 
-	outerDegraded := sample.L1Mode == "icmp" && (sample.L1OuterState == StateDown || sample.L1OuterLoss >= 0.05)
+	outerLossOrDown := sample.L1Mode == "icmp" && (sample.L1OuterState == StateDown || sample.L1OuterLoss >= 0.05)
+	outerHighLatency := sample.L1Mode == "icmp" && sample.L1OuterState == StateUp && sample.L1OuterRTTMs >= OuterHighRTTMs
+	outerDegraded := outerLossOrDown || outerHighLatency
 	saDown := sample.L2IKEState == StateDown || sample.L2ChildState == StateDown
-	udpDegraded := sample.L4UDPState == StateDown || (sample.L4UDPState == StateUp && sample.L4UDPLoss >= 0.05)
+	udpLossOrDown := sample.L4UDPState == StateDown || (sample.L4UDPState == StateUp && sample.L4UDPLoss >= UDPPeakLossRatio)
+	udpJitterMs := SampleJitterMs(sample)
+	tunnelOverheadMs := 0.0
+	if sample.L1Mode == "icmp" && sample.L1OuterState == StateUp && sample.L1OuterRTTMs > 0 && sample.L4UDPState == StateUp && sample.L4UDPRTTMs > 0 {
+		if diff := sample.L4UDPRTTMs - sample.L1OuterRTTMs; diff > 0 {
+			tunnelOverheadMs = diff
+		}
+	}
+	udpLatencyJitterDegraded := sample.L4UDPState == StateUp && (sample.L4UDPRTTMs >= UDPHighRTTMs || sample.L4UDPP95Ms >= UDPHighP95Ms || udpJitterMs >= UDPHighJitterMs || tunnelOverheadMs >= TunnelOverheadHighMs)
+	udpDegraded := udpLossOrDown || udpLatencyJitterDegraded
 
-	// 1. Layer 1: Outer WAN / ISP degradation takes root precedence when outer ICMP is failing.
+	// 1. Layer 1: Outer WAN / ISP degradation takes root precedence when outer ICMP is failing or spiking.
 	if outerDegraded {
 		evidence = append(evidence, fmt.Sprintf("L1 outer state=%d loss=%.1f%% rtt=%.1fms", sample.L1OuterState, sample.L1OuterLoss*100, sample.L1OuterRTTMs))
+		if outerHighLatency {
+			evidence = append(evidence, fmt.Sprintf("L1 outer latency spike rtt=%.1fms >= %.0fms", sample.L1OuterRTTMs, OuterHighRTTMs))
+		}
 		if saDown {
 			evidence = append(evidence, "L2 IPsec SA simultaneously down")
 		}
 		if udpDegraded {
-			evidence = append(evidence, fmt.Sprintf("L4 UDP probe loss=%.1f%%", sample.L4UDPLoss*100))
+			evidence = append(evidence, fmt.Sprintf("L4 UDP probe rtt=%.1fms p95=%.1fms loss=%.1f%%", sample.L4UDPRTTMs, sample.L4UDPP95Ms, sample.L4UDPLoss*100))
 		}
 		sev := "warning"
 		if sample.L1OuterState == StateDown || saDown || sample.L4UDPState == StateDown {
 			sev = "critical"
 		}
+		summaryZH := "公网外层线路丢包或中断，建议优先排查本端或对端运营商线路。"
+		summaryEN := "Outer WAN/ISP path is degraded or down; investigate ISP/public underlay first."
+		if !outerLossOrDown && outerHighLatency {
+			summaryZH = fmt.Sprintf("公网外层线路延迟偏高（%.1f ms ≥ %.0f ms），可能存在运营商绕路或拥塞，建议优先核查公网线路。", sample.L1OuterRTTMs, OuterHighRTTMs)
+			summaryEN = fmt.Sprintf("Outer WAN latency spiked (%.1f ms >= %.0f ms), indicating ISP congestion or detour.", sample.L1OuterRTTMs, OuterHighRTTMs)
+		}
 		return DiagnosisResult{
 			Code:       CauseISPOuterDegraded,
 			Severity:   sev,
-			SummaryZH:  "公网外层线路丢包或中断，建议优先排查本端或对端运营商线路。",
-			SummaryEN:  "Outer WAN/ISP path is degraded or down; investigate ISP/public underlay first.",
+			SummaryZH:  summaryZH,
+			SummaryEN:  summaryEN,
 			Evidence:   evidence,
 			LayerFault: "L1_OUTER",
 		}
@@ -165,8 +208,8 @@ func Diagnose(sample storage.MetricSample, recentEvents []storage.TimelineEvent)
 		}
 	}
 
-	// 5. Layer 4: Outer & SA & XFRM clean, yet cross-tunnel UDP probe fails/loses packets.
-	if udpDegraded {
+	// 5a. Layer 4: Outer & SA & XFRM clean, yet cross-tunnel UDP probe fails/loses packets.
+	if udpLossOrDown {
 		evidence = append(evidence,
 			"L2 IKE=UP CHILD=UP",
 			fmt.Sprintf("L4 cross-tunnel UDP state=%d loss=%.1f%% rtt=%.1fms", sample.L4UDPState, sample.L4UDPLoss*100, sample.L4UDPRTTMs),
@@ -181,8 +224,27 @@ func Diagnose(sample storage.MetricSample, recentEvents []storage.TimelineEvent)
 		return DiagnosisResult{
 			Code:       CauseTunnelBlackholeAsymmetric,
 			Severity:   sev,
-			SummaryZH:  "公网与隧道状态正常，但内网业务探测不通，请检查对端静态路由、回程路由及 NAT 豁免。",
-			SummaryEN:  "Outer WAN and IPsec SAs are UP, but end-to-end UDP failed (blackhole, asymmetric return route, or peer policy/NAT).",
+			SummaryZH:  "公网与隧道状态正常，但内网业务探测不通或丢包，请检查对端静态路由、回程路由及 NAT 豁免。",
+			SummaryEN:  "Outer WAN and IPsec SAs are UP, but end-to-end UDP failed or lost packets (blackhole, asymmetric return route, or peer policy/NAT).",
+			Evidence:   evidence,
+			LayerFault: "L4_UDP",
+		}
+	}
+
+	// 5b. Layer 4: Outer & SA & XFRM clean and 0% loss, yet tunnel latency/jitter spiked.
+	if udpLatencyJitterDegraded {
+		evidence = append(evidence,
+			"L2 IKE=UP CHILD=UP",
+			fmt.Sprintf("L4 UDP rtt=%.1fms p95=%.1fms jitter=%.1fms loss=%.1f%%", sample.L4UDPRTTMs, sample.L4UDPP95Ms, udpJitterMs, sample.L4UDPLoss*100),
+		)
+		if tunnelOverheadMs >= TunnelOverheadHighMs {
+			evidence = append(evidence, fmt.Sprintf("L4-L1 tunnel overhead=+%.1fms (outer=%.1fms)", tunnelOverheadMs, sample.L1OuterRTTMs))
+		}
+		return DiagnosisResult{
+			Code:       CauseTunnelLatencyJitter,
+			Severity:   "warning",
+			SummaryZH:  fmt.Sprintf("外层公网正常，但隧道内延迟或抖动偏高（延迟 %.1f ms / P95 %.1f ms / 抖动 %.1f ms），可能存在隧道拥塞或对端转发队列积压。", sample.L4UDPRTTMs, sample.L4UDPP95Ms, udpJitterMs),
+			SummaryEN:  fmt.Sprintf("Outer WAN is clean, but cross-tunnel latency/jitter spiked (rtt=%.1fms, p95=%.1fms, jitter=%.1fms), indicating tunnel or peer queuing congestion.", sample.L4UDPRTTMs, sample.L4UDPP95Ms, udpJitterMs),
 			Evidence:   evidence,
 			LayerFault: "L4_UDP",
 		}
@@ -238,13 +300,70 @@ func SummarizeWindow(samples []storage.MetricSample, events []storage.TimelineEv
 		"ok":       1,
 	}
 	best := Diagnose(samples[len(samples)-1], events)
+	bestLoss := maxSampleLoss(samples[len(samples)-1])
+	bestRTT := maxSampleRTT(samples[len(samples)-1])
+	degradedCount := 0
+	var peakL1RTT, peakL4RTT, peakJitter, peakLoss float64
 	for _, s := range samples {
 		d := Diagnose(s, events)
-		if rank[d.Severity] > rank[best.Severity] {
+		sLoss := maxSampleLoss(s)
+		sRTT := maxSampleRTT(s)
+		if d.Severity == "critical" || d.Severity == "warning" {
+			degradedCount++
+		}
+		if s.L1OuterState == StateUp && s.L1OuterRTTMs > peakL1RTT {
+			peakL1RTT = s.L1OuterRTTMs
+		}
+		if s.L4UDPState == StateUp && s.L4UDPRTTMs > peakL4RTT {
+			peakL4RTT = s.L4UDPRTTMs
+		}
+		if j := SampleJitterMs(s); j > peakJitter {
+			peakJitter = j
+		}
+		if sLoss > peakLoss {
+			peakLoss = sLoss
+		}
+		if rank[d.Severity] > rank[best.Severity] ||
+			(rank[d.Severity] == rank[best.Severity] && (sLoss > bestLoss || (sLoss == bestLoss && sRTT > bestRTT))) {
 			best = d
+			bestLoss = sLoss
+			bestRTT = sRTT
 		}
 	}
+	if len(samples) > 1 && degradedCount > 0 {
+		best.Evidence = append(best.Evidence, fmt.Sprintf(
+			"window summary: degraded=%d/%d peak_loss=%.1f%% peak_l1_rtt=%.1fms peak_l4_rtt=%.1fms peak_jitter=%.1fms",
+			degradedCount, len(samples), peakLoss*100, peakL1RTT, peakL4RTT, peakJitter,
+		))
+	}
 	return best
+}
+
+func maxSampleLoss(s storage.MetricSample) float64 {
+	m := 0.0
+	if s.L1Mode == "icmp" && s.L1OuterLoss > m {
+		m = s.L1OuterLoss
+	}
+	if s.L4UDPState >= 0 && s.L4UDPLoss > m {
+		m = s.L4UDPLoss
+	}
+	return m
+}
+
+func maxSampleRTT(s storage.MetricSample) float64 {
+	m := 0.0
+	if s.L1Mode == "icmp" && s.L1OuterState == StateUp && s.L1OuterRTTMs > m {
+		m = s.L1OuterRTTMs
+	}
+	if s.L4UDPState == StateUp {
+		if s.L4UDPRTTMs > m {
+			m = s.L4UDPRTTMs
+		}
+		if s.L4UDPP95Ms > m {
+			m = s.L4UDPP95Ms
+		}
+	}
+	return m
 }
 
 func isSAFaultCategory(cat string) bool {

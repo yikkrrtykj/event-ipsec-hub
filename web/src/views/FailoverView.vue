@@ -45,7 +45,11 @@ const autoFoForm = ref({
   enabled: false,
   interval_sec: 10,
   threshold: 3,
-  apply_gate: true
+  apply_gate: true,
+  degrade_enabled: true,
+  max_loss_pct: 15,
+  max_rtt_ms: 200,
+  max_jitter_ms: 60
 })
 const autoTimeoutSec = computed(() => {
   const iv = Math.min(60, Math.max(5, Number(autoFoForm.value.interval_sec) || 10))
@@ -80,7 +84,11 @@ async function loadPeerConfig() {
       enabled: Boolean(cfg.auto_failover_enabled),
       interval_sec: Number(cfg.auto_failover_interval_sec) || 10,
       threshold: Number(cfg.auto_failover_threshold) || 3,
-      apply_gate: cfg.auto_failover_apply_gate !== false
+      apply_gate: cfg.auto_failover_apply_gate !== false,
+      degrade_enabled: cfg.auto_failover_degrade_enabled !== false,
+      max_loss_pct: Number(cfg.auto_failover_max_loss_pct) || 15,
+      max_rtt_ms: Number(cfg.auto_failover_max_rtt_ms) || 200,
+      max_jitter_ms: Number(cfg.auto_failover_max_jitter_ms) || 60
     }
     if (cfg.enabled) {
       await loadPeerStatus()
@@ -199,6 +207,9 @@ async function saveAutoFailover() {
   try {
     const iv = Math.min(60, Math.max(5, Math.round(Number(autoFoForm.value.interval_sec) || 10)))
     const th = Math.min(20, Math.max(2, Math.round(Number(autoFoForm.value.threshold) || 3)))
+    const maxLoss = Math.min(80, Math.max(5, Number(autoFoForm.value.max_loss_pct) || 15))
+    const maxRtt = Math.min(2000, Math.max(50, Number(autoFoForm.value.max_rtt_ms) || 200))
+    const maxJitter = Math.min(500, Math.max(15, Number(autoFoForm.value.max_jitter_ms) || 60))
     const cfg = await api('/api/v1/peer-hub', {
       method: 'PUT',
       body: JSON.stringify({
@@ -211,7 +222,11 @@ async function saveAutoFailover() {
         auto_failover_enabled: autoFoForm.value.enabled,
         auto_failover_interval_sec: iv,
         auto_failover_threshold: th,
-        auto_failover_apply_gate: autoFoForm.value.apply_gate
+        auto_failover_apply_gate: autoFoForm.value.apply_gate,
+        auto_failover_degrade_enabled: autoFoForm.value.degrade_enabled,
+        auto_failover_max_loss_pct: maxLoss,
+        auto_failover_max_rtt_ms: maxRtt,
+        auto_failover_max_jitter_ms: maxJitter
       })
     })
     peerConfig.value = cfg
@@ -219,7 +234,11 @@ async function saveAutoFailover() {
       enabled: Boolean(cfg.auto_failover_enabled),
       interval_sec: Number(cfg.auto_failover_interval_sec) || 10,
       threshold: Number(cfg.auto_failover_threshold) || 3,
-      apply_gate: cfg.auto_failover_apply_gate !== false
+      apply_gate: cfg.auto_failover_apply_gate !== false,
+      degrade_enabled: cfg.auto_failover_degrade_enabled !== false,
+      max_loss_pct: Number(cfg.auto_failover_max_loss_pct) || 15,
+      max_rtt_ms: Number(cfg.auto_failover_max_rtt_ms) || 200,
+      max_jitter_ms: Number(cfg.auto_failover_max_jitter_ms) || 60
     }
     toast.success(t('msgAutoFoSaved'))
   } catch (e: any) {
@@ -506,11 +525,35 @@ onMounted(load)
             </div>
           </div>
           <label style="display: flex; align-items: center; gap: 8px; cursor: pointer; margin-bottom: 8px; font-size: 12.5px;">
+            <input type="checkbox" v-model="autoFoForm.degrade_enabled" />
+            <span>{{ t('autoFoDegradeCb') }}</span>
+          </label>
+          <div
+            v-if="autoFoForm.degrade_enabled"
+            style="display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 10px; margin-bottom: 10px;"
+          >
+            <div class="field" style="margin-bottom: 0;">
+              <label>{{ t('autoFoMaxLossLabel') }}</label>
+              <input v-model.number="autoFoForm.max_loss_pct" type="number" min="5" max="80" class="input" />
+            </div>
+            <div class="field" style="margin-bottom: 0;">
+              <label>{{ t('autoFoMaxRttLabel') }}</label>
+              <input v-model.number="autoFoForm.max_rtt_ms" type="number" min="50" max="2000" class="input" />
+            </div>
+            <div class="field" style="margin-bottom: 0;">
+              <label>{{ t('autoFoMaxJitterLabel') }}</label>
+              <input v-model.number="autoFoForm.max_jitter_ms" type="number" min="15" max="500" class="input" />
+            </div>
+          </div>
+          <label style="display: flex; align-items: center; gap: 8px; cursor: pointer; margin-bottom: 8px; font-size: 12.5px;">
             <input type="checkbox" v-model="autoFoForm.apply_gate" />
             <span>{{ t('autoFoApplyGateCb') }}</span>
           </label>
-          <div class="muted" style="font-size: 12px; margin-bottom: 6px;">
+          <div class="muted" style="font-size: 12px; margin-bottom: 4px;">
             {{ t('autoFoPreviewFmt', { sec: autoTimeoutSec }) }}
+          </div>
+          <div v-if="autoFoForm.degrade_enabled" class="muted" style="font-size: 12px; margin-bottom: 6px;">
+            {{ t('autoFoPreviewSoftFmt', { loss: autoFoForm.max_loss_pct, rtt: autoFoForm.max_rtt_ms, jitter: autoFoForm.max_jitter_ms, sec: autoTimeoutSec }) }}
           </div>
           <div class="muted" style="font-size: 12px; margin-bottom: 10px;">
             {{ t('autoFoHillstoneNote') }}

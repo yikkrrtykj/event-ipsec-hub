@@ -36,21 +36,37 @@ const peerTokenHeader = "X-IPsecVPN-Peer-Token"
 
 // PeerHubConfig persists optional dual-hub pairing settings under /var/lib/ipsecvpn-web/peer-hub.json.
 type PeerHubConfig struct {
-	Enabled               bool   `json:"enabled"`
-	PeerName              string `json:"peer_name"`
-	PeerURL               string `json:"peer_url"`
-	SharedToken           string `json:"shared_token"`
-	AllowInsecureTLS      bool   `json:"allow_insecure_tls"`
-	PinnedCertSHA256      string `json:"pinned_cert_sha256,omitempty"`
-	AutoFailoverEnabled   bool   `json:"auto_failover_enabled"`
-	AutoFailoverInterval  int    `json:"auto_failover_interval_sec"`
-	AutoFailoverThreshold int    `json:"auto_failover_threshold"`
-	AutoFailoverApplyGate *bool  `json:"auto_failover_apply_gate,omitempty"`
-	UpdatedAt             int64  `json:"updated_at"`
+	Enabled                    bool    `json:"enabled"`
+	PeerName                   string  `json:"peer_name"`
+	PeerURL                    string  `json:"peer_url"`
+	SharedToken                string  `json:"shared_token"`
+	AllowInsecureTLS           bool    `json:"allow_insecure_tls"`
+	PinnedCertSHA256           string  `json:"pinned_cert_sha256,omitempty"`
+	AutoFailoverEnabled        bool    `json:"auto_failover_enabled"`
+	AutoFailoverInterval       int     `json:"auto_failover_interval_sec"`
+	AutoFailoverThreshold      int     `json:"auto_failover_threshold"`
+	AutoFailoverApplyGate      *bool   `json:"auto_failover_apply_gate,omitempty"`
+	AutoFailoverDegradeEnabled *bool   `json:"auto_failover_degrade_enabled,omitempty"`
+	AutoFailoverMaxLossPct     float64 `json:"auto_failover_max_loss_pct,omitempty"`
+	AutoFailoverMaxRTTMs       float64 `json:"auto_failover_max_rtt_ms,omitempty"`
+	AutoFailoverMaxJitterMs    float64 `json:"auto_failover_max_jitter_ms,omitempty"`
+	UpdatedAt                  int64   `json:"updated_at"`
 }
 
-func effectiveAutoFailover(cfg PeerHubConfig) (enabled bool, intervalSec int, threshold int, applyGate bool) {
-	intervalSec = cfg.AutoFailoverInterval
+// AutoFailoverPolicy holds normalized, clamped parameters for the auto-failover watcher.
+type AutoFailoverPolicy struct {
+	Enabled        bool
+	IntervalSec    int
+	Threshold      int
+	ApplyGate      bool
+	DegradeEnabled bool
+	MaxLossPct     float64
+	MaxRTTMs       float64
+	MaxJitterMs    float64
+}
+
+func effectiveAutoFailoverPolicy(cfg PeerHubConfig) AutoFailoverPolicy {
+	intervalSec := cfg.AutoFailoverInterval
 	if intervalSec <= 0 {
 		intervalSec = 10
 	} else if intervalSec < 5 {
@@ -58,7 +74,7 @@ func effectiveAutoFailover(cfg PeerHubConfig) (enabled bool, intervalSec int, th
 	} else if intervalSec > 60 {
 		intervalSec = 60
 	}
-	threshold = cfg.AutoFailoverThreshold
+	threshold := cfg.AutoFailoverThreshold
 	if threshold <= 0 {
 		threshold = 3
 	} else if threshold < 2 {
@@ -66,12 +82,53 @@ func effectiveAutoFailover(cfg PeerHubConfig) (enabled bool, intervalSec int, th
 	} else if threshold > 20 {
 		threshold = 20
 	}
-	applyGate = true
+	applyGate := true
 	if cfg.AutoFailoverApplyGate != nil {
 		applyGate = *cfg.AutoFailoverApplyGate
 	}
-	enabled = cfg.Enabled && cfg.AutoFailoverEnabled
-	return enabled, intervalSec, threshold, applyGate
+	degradeEnabled := true
+	if cfg.AutoFailoverDegradeEnabled != nil {
+		degradeEnabled = *cfg.AutoFailoverDegradeEnabled
+	}
+	maxLoss := cfg.AutoFailoverMaxLossPct
+	if maxLoss <= 0 {
+		maxLoss = 15
+	} else if maxLoss < 5 {
+		maxLoss = 5
+	} else if maxLoss > 80 {
+		maxLoss = 80
+	}
+	maxRTT := cfg.AutoFailoverMaxRTTMs
+	if maxRTT <= 0 {
+		maxRTT = 200
+	} else if maxRTT < 50 {
+		maxRTT = 50
+	} else if maxRTT > 2000 {
+		maxRTT = 2000
+	}
+	maxJitter := cfg.AutoFailoverMaxJitterMs
+	if maxJitter <= 0 {
+		maxJitter = 60
+	} else if maxJitter < 15 {
+		maxJitter = 15
+	} else if maxJitter > 500 {
+		maxJitter = 500
+	}
+	return AutoFailoverPolicy{
+		Enabled:        cfg.Enabled && cfg.AutoFailoverEnabled,
+		IntervalSec:    intervalSec,
+		Threshold:      threshold,
+		ApplyGate:      applyGate,
+		DegradeEnabled: degradeEnabled,
+		MaxLossPct:     maxLoss,
+		MaxRTTMs:       maxRTT,
+		MaxJitterMs:    maxJitter,
+	}
+}
+
+func effectiveAutoFailover(cfg PeerHubConfig) (enabled bool, intervalSec int, threshold int, applyGate bool) {
+	pol := effectiveAutoFailoverPolicy(cfg)
+	return pol.Enabled, pol.IntervalSec, pol.Threshold, pol.ApplyGate
 }
 
 type PeerSiteSummary struct {
@@ -83,7 +140,12 @@ type PeerSiteSummary struct {
 	L2ChildState      int     `json:"l2_child_state"`
 	L4UDPState        int     `json:"l4_udp_state"`
 	L1OuterRTTMs      float64 `json:"l1_outer_rtt_ms"`
+	L1OuterLoss       float64 `json:"l1_outer_loss"`
 	L4UDPRTTMs        float64 `json:"l4_udp_rtt_ms"`
+	L4UDPP95Ms        float64 `json:"l4_udp_p95_ms"`
+	L4UDPLoss         float64 `json:"l4_udp_loss"`
+	L4UDPJitterMs     float64 `json:"l4_udp_jitter_ms"`
+	SampleAgeMs       int64   `json:"sample_age_ms"`
 	DiagnosisCode     string  `json:"diagnosis_code"`
 	DiagnosisSeverity string  `json:"diagnosis_severity"`
 }
@@ -354,6 +416,10 @@ func (s *Server) findActiveProfile() (*storage.ProfileRecord, []storage.ProfileR
 }
 
 func (s *Server) buildLocalPeerStatus(ctx context.Context) PeerStatusPayload {
+	return s.buildLocalPeerStatusAt(ctx, time.Now())
+}
+
+func (s *Server) buildLocalPeerStatusAt(ctx context.Context, now time.Time) PeerStatusPayload {
 	active, _ := s.findActiveProfile()
 	foState, _ := failover.LoadState(s.cfg.FailoverStateFile)
 	hubRole := foState.HubRole
@@ -361,7 +427,7 @@ func (s *Server) buildLocalPeerStatus(ctx context.Context) PeerStatusPayload {
 		hubRole = "primary"
 	}
 
-	nowMs := time.Now().UnixMilli()
+	nowMs := now.UnixMilli()
 	samples, _ := s.store.QueryMetricSamples("", nowMs-60*60_000, nowMs+1000, 1000)
 	events, _ := s.store.QueryTimelineEvents("", nowMs-60*60_000, nowMs+1000, 50)
 	latestBySite := make(map[string]storage.MetricSample)
@@ -414,6 +480,13 @@ func (s *Server) buildLocalPeerStatus(ctx context.Context) PeerStatusPayload {
 			}
 		}
 		diag := telemetry.Diagnose(sm, events)
+		ageMs := int64(-1)
+		if ok && sm.TsMs > 0 {
+			ageMs = nowMs - sm.TsMs
+			if ageMs < 0 {
+				ageMs = 0
+			}
+		}
 		sites = append(sites, PeerSiteSummary{
 			SiteID:            sid,
 			DisplayName:       siteDisplay[sid],
@@ -423,7 +496,12 @@ func (s *Server) buildLocalPeerStatus(ctx context.Context) PeerStatusPayload {
 			L2ChildState:      sm.L2ChildState,
 			L4UDPState:        sm.L4UDPState,
 			L1OuterRTTMs:      sm.L1OuterRTTMs,
+			L1OuterLoss:       sm.L1OuterLoss,
 			L4UDPRTTMs:        sm.L4UDPRTTMs,
+			L4UDPP95Ms:        sm.L4UDPP95Ms,
+			L4UDPLoss:         sm.L4UDPLoss,
+			L4UDPJitterMs:     telemetry.SampleJitterMs(sm),
+			SampleAgeMs:       ageMs,
 			DiagnosisCode:     diag.Code,
 			DiagnosisSeverity: diag.Severity,
 		})
@@ -519,21 +597,25 @@ func (s *Server) queryPeerStatus(ctx context.Context, cfg PeerHubConfig) PeerChe
 }
 
 func (s *Server) peerConfigSummary(cfg PeerHubConfig) map[string]any {
-	_, intervalSec, threshold, applyGate := effectiveAutoFailover(cfg)
+	pol := effectiveAutoFailoverPolicy(cfg)
 	out := map[string]any{
-		"enabled":                   cfg.Enabled,
-		"peer_name":                 cfg.PeerName,
-		"peer_url":                  cfg.PeerURL,
-		"has_token":                 strings.TrimSpace(cfg.SharedToken) != "",
-		"masked_token":              maskToken(cfg.SharedToken),
-		"allow_insecure_tls":        cfg.AllowInsecureTLS,
-		"pinned_cert_sha256":        cfg.PinnedCertSHA256,
-		"local_cert_sha256":         s.localCertSHA256(),
-		"auto_failover_enabled":     cfg.AutoFailoverEnabled,
-		"auto_failover_interval_sec": intervalSec,
-		"auto_failover_threshold":   threshold,
-		"auto_failover_apply_gate":  applyGate,
-		"updated_at":                cfg.UpdatedAt,
+		"enabled":                       cfg.Enabled,
+		"peer_name":                     cfg.PeerName,
+		"peer_url":                      cfg.PeerURL,
+		"has_token":                     strings.TrimSpace(cfg.SharedToken) != "",
+		"masked_token":                  maskToken(cfg.SharedToken),
+		"allow_insecure_tls":            cfg.AllowInsecureTLS,
+		"pinned_cert_sha256":            cfg.PinnedCertSHA256,
+		"local_cert_sha256":             s.localCertSHA256(),
+		"auto_failover_enabled":         cfg.AutoFailoverEnabled,
+		"auto_failover_interval_sec":    pol.IntervalSec,
+		"auto_failover_threshold":       pol.Threshold,
+		"auto_failover_apply_gate":      pol.ApplyGate,
+		"auto_failover_degrade_enabled": pol.DegradeEnabled,
+		"auto_failover_max_loss_pct":    pol.MaxLossPct,
+		"auto_failover_max_rtt_ms":      pol.MaxRTTMs,
+		"auto_failover_max_jitter_ms":   pol.MaxJitterMs,
+		"updated_at":                    cfg.UpdatedAt,
 	}
 	if rt := s.getLastAutoStatus(); rt != nil {
 		out["auto_failover_runtime"] = rt
@@ -552,18 +634,22 @@ func (s *Server) handleGetPeerHub(w http.ResponseWriter, _ *http.Request, _ sess
 
 func (s *Server) handlePutPeerHub(w http.ResponseWriter, r *http.Request, sess sessionEntry) {
 	var req struct {
-		Enabled               bool   `json:"enabled"`
-		PeerName              string `json:"peer_name"`
-		PeerURL               string `json:"peer_url"`
-		SharedToken           string `json:"shared_token"`
-		KeepToken             bool   `json:"keep_token"`
-		GenerateToken         bool   `json:"generate_token"`
-		AllowInsecureTLS      *bool  `json:"allow_insecure_tls"`
-		PinnedCertSHA256      string `json:"pinned_cert_sha256"`
-		AutoFailoverEnabled   *bool  `json:"auto_failover_enabled"`
-		AutoFailoverInterval  *int   `json:"auto_failover_interval_sec"`
-		AutoFailoverThreshold *int   `json:"auto_failover_threshold"`
-		AutoFailoverApplyGate *bool  `json:"auto_failover_apply_gate"`
+		Enabled                    bool     `json:"enabled"`
+		PeerName                   string   `json:"peer_name"`
+		PeerURL                    string   `json:"peer_url"`
+		SharedToken                string   `json:"shared_token"`
+		KeepToken                  bool     `json:"keep_token"`
+		GenerateToken              bool     `json:"generate_token"`
+		AllowInsecureTLS           *bool    `json:"allow_insecure_tls"`
+		PinnedCertSHA256           string   `json:"pinned_cert_sha256"`
+		AutoFailoverEnabled        *bool    `json:"auto_failover_enabled"`
+		AutoFailoverInterval       *int     `json:"auto_failover_interval_sec"`
+		AutoFailoverThreshold      *int     `json:"auto_failover_threshold"`
+		AutoFailoverApplyGate      *bool    `json:"auto_failover_apply_gate"`
+		AutoFailoverDegradeEnabled *bool    `json:"auto_failover_degrade_enabled"`
+		AutoFailoverMaxLossPct     *float64 `json:"auto_failover_max_loss_pct"`
+		AutoFailoverMaxRTTMs       *float64 `json:"auto_failover_max_rtt_ms"`
+		AutoFailoverMaxJitterMs    *float64 `json:"auto_failover_max_jitter_ms"`
 	}
 	if err := decodeJSONBody(r, &req); err != nil {
 		writeJSONResp(w, http.StatusBadRequest, map[string]any{"error": "Invalid JSON."})
@@ -638,24 +724,49 @@ func (s *Server) handlePutPeerHub(w http.ResponseWriter, r *http.Request, sess s
 		v := *req.AutoFailoverApplyGate
 		autoApplyGate = &v
 	}
+	autoDegrade := cur.AutoFailoverDegradeEnabled
+	if req.AutoFailoverDegradeEnabled != nil {
+		v := *req.AutoFailoverDegradeEnabled
+		autoDegrade = &v
+	}
+	autoMaxLoss := cur.AutoFailoverMaxLossPct
+	if req.AutoFailoverMaxLossPct != nil {
+		autoMaxLoss = *req.AutoFailoverMaxLossPct
+	}
+	autoMaxRTT := cur.AutoFailoverMaxRTTMs
+	if req.AutoFailoverMaxRTTMs != nil {
+		autoMaxRTT = *req.AutoFailoverMaxRTTMs
+	}
+	autoMaxJitter := cur.AutoFailoverMaxJitterMs
+	if req.AutoFailoverMaxJitterMs != nil {
+		autoMaxJitter = *req.AutoFailoverMaxJitterMs
+	}
 
 	next := PeerHubConfig{
-		Enabled:               req.Enabled,
-		PeerName:              strings.TrimSpace(req.PeerName),
-		PeerURL:               normalizedURL,
-		SharedToken:           token,
-		AllowInsecureTLS:      allowInsecure,
-		PinnedCertSHA256:      pinnedFP,
-		AutoFailoverEnabled:   autoEnabled,
-		AutoFailoverInterval:  autoInterval,
-		AutoFailoverThreshold: autoThreshold,
-		AutoFailoverApplyGate: autoApplyGate,
-		UpdatedAt:             time.Now().UnixMilli(),
+		Enabled:                    req.Enabled,
+		PeerName:                   strings.TrimSpace(req.PeerName),
+		PeerURL:                    normalizedURL,
+		SharedToken:                token,
+		AllowInsecureTLS:           allowInsecure,
+		PinnedCertSHA256:           pinnedFP,
+		AutoFailoverEnabled:        autoEnabled,
+		AutoFailoverInterval:       autoInterval,
+		AutoFailoverThreshold:      autoThreshold,
+		AutoFailoverApplyGate:      autoApplyGate,
+		AutoFailoverDegradeEnabled: autoDegrade,
+		AutoFailoverMaxLossPct:     autoMaxLoss,
+		AutoFailoverMaxRTTMs:       autoMaxRTT,
+		AutoFailoverMaxJitterMs:    autoMaxJitter,
+		UpdatedAt:                  time.Now().UnixMilli(),
 	}
-	_, nextInterval, nextThreshold, nextGate := effectiveAutoFailover(next)
-	next.AutoFailoverInterval = nextInterval
-	next.AutoFailoverThreshold = nextThreshold
-	next.AutoFailoverApplyGate = &nextGate
+	pol := effectiveAutoFailoverPolicy(next)
+	next.AutoFailoverInterval = pol.IntervalSec
+	next.AutoFailoverThreshold = pol.Threshold
+	next.AutoFailoverApplyGate = &pol.ApplyGate
+	next.AutoFailoverDegradeEnabled = &pol.DegradeEnabled
+	next.AutoFailoverMaxLossPct = pol.MaxLossPct
+	next.AutoFailoverMaxRTTMs = pol.MaxRTTMs
+	next.AutoFailoverMaxJitterMs = pol.MaxJitterMs
 
 	if err := s.savePeerHubConfig(next); err != nil {
 		writeJSONResp(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
@@ -663,14 +774,18 @@ func (s *Server) handlePutPeerHub(w http.ResponseWriter, r *http.Request, sess s
 	}
 
 	_ = s.store.RecordAudit(sess.Username, extractClientIP(r.RemoteAddr), "save_peer_hub", next.PeerURL, "PASS", map[string]any{
-		"enabled":                   next.Enabled,
-		"peer_name":                 next.PeerName,
-		"allow_insecure_tls":        next.AllowInsecureTLS,
-		"has_pinned_cert":           next.PinnedCertSHA256 != "",
-		"auto_failover_enabled":     next.AutoFailoverEnabled,
-		"auto_failover_interval_sec": next.AutoFailoverInterval,
-		"auto_failover_threshold":   next.AutoFailoverThreshold,
-		"auto_failover_apply_gate":  nextGate,
+		"enabled":                       next.Enabled,
+		"peer_name":                     next.PeerName,
+		"allow_insecure_tls":            next.AllowInsecureTLS,
+		"has_pinned_cert":               next.PinnedCertSHA256 != "",
+		"auto_failover_enabled":         next.AutoFailoverEnabled,
+		"auto_failover_interval_sec":    next.AutoFailoverInterval,
+		"auto_failover_threshold":       next.AutoFailoverThreshold,
+		"auto_failover_apply_gate":      pol.ApplyGate,
+		"auto_failover_degrade_enabled": pol.DegradeEnabled,
+		"auto_failover_max_loss_pct":    pol.MaxLossPct,
+		"auto_failover_max_rtt_ms":      pol.MaxRTTMs,
+		"auto_failover_max_jitter_ms":   pol.MaxJitterMs,
 	})
 
 	resp := s.peerConfigSummary(next)
