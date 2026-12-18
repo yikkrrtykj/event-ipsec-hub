@@ -82,14 +82,3 @@ func TestBothUnhealthyAndHubRoleSwap(t *testing.T) {
 		t.Fatalf("expected NOOP_ALREADY_BACKUP without duplicate history, got %v", b2)
 	}
 }
-
-func TestObserveMatrix(t *testing.T) {
-	if out := Observe("primary", "backup", nil, nil, false); out["state"] != "ASYMMETRIC_STOP" {
-		t.Fatalf("expected ASYMMETRIC_STOP, got %v", out)
-	}
-	proof := &PathProof{Path: "backup", UDPBoth: true, TCPBoth: true, SourcePreserved: true, Pinned: true}
-	ready := [2]bool{true, true}
-	if out := Observe("backup", "backup", proof, &ready, true); out["state"] != "MANUAL_CUTOVER_REQUIRED" {
-		t.Fatalf("expected MANUAL_CUTOVER_REQUIRED, got %v", out)
-	}
-}

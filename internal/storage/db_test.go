@@ -91,4 +91,60 @@ func TestStoreLifecycleMetricsEventsAndRetention(t *testing.T) {
 	if v, ok, err := st.GetKV("retention_days"); err != nil || !ok || v != "14" {
 		t.Fatalf("unexpected GetKV: v=%q ok=%v err=%v", v, ok, err)
 	}
+
+	// Active profile lookup, secret lookup, batch insert, latest-by-site, downsampled timeline, recent events
+	act, err := st.GetActiveProfile()
+	if err != nil || act == nil || act.ID != "esports-spring" {
+		t.Fatalf("expected GetActiveProfile=esports-spring, got %+v err=%v", act, err)
+	}
+	if err := st.UpsertSecretMeta(SecretMeta{Ref: "file:/etc/ipsecvpn/secrets/venue1.psk", SiteID: "venue-1", SHA256: "deadbeef"}); err != nil {
+		t.Fatalf("UpsertSecretMeta: %v", err)
+	}
+	if sm, err := st.FindSecretMetaBySite("venue-1"); err != nil || sm == nil || sm.SHA256 != "deadbeef" {
+		t.Fatalf("FindSecretMetaBySite failed: %+v err=%v", sm, err)
+	}
+
+	batch := make([]MetricSample, 0, 12)
+	for i := 0; i < 10; i++ {
+		stVal, rtt, rc := 1, 15.0+float64(i), "HEALTHY"
+		if i == 4 {
+			stVal, rtt, rc = 0, 120.0, "TUNNEL_DOWN"
+		}
+		batch = append(batch, MetricSample{
+			TsMs: int64(10000 + i*1000), SiteID: "venue-a", L1OuterState: 1, L1OuterRTTMs: 10,
+			L2IKEState: 1, L2ChildState: 1, L4UDPState: stVal, L4UDPRTTMs: rtt, L4UDPLoss: float64(1-stVal) * 0.5,
+			RootCause: rc,
+		})
+	}
+	batch = append(batch,
+		MetricSample{TsMs: 11000, SiteID: "venue-b", L1OuterState: 1, L2IKEState: 1, L2ChildState: 1, L4UDPState: 1, L4UDPRTTMs: 22, RootCause: "HEALTHY"},
+		MetricSample{TsMs: 19000, SiteID: "venue-b", L1OuterState: 1, L2IKEState: 1, L2ChildState: 1, L4UDPState: 1, L4UDPRTTMs: 25, RootCause: "HEALTHY"},
+	)
+	if err := st.InsertMetricSamplesBatch(batch); err != nil {
+		t.Fatalf("InsertMetricSamplesBatch: %v", err)
+	}
+	latest, err := st.LatestMetricSamplesBySite("", 9000, 20000)
+	if err != nil || len(latest) != 2 || latest[0].SiteID != "venue-a" || latest[0].TsMs != 19000 || latest[1].TsMs != 19000 {
+		t.Fatalf("unexpected LatestMetricSamplesBySite: %+v err=%v", latest, err)
+	}
+	downsampled, err := st.QueryTimelineSamples("venue-a", 10000, 19000, 3)
+	if err != nil || len(downsampled) < 2 || len(downsampled) > 4 {
+		t.Fatalf("expected downsampled points, got len=%d err=%v", len(downsampled), err)
+	}
+	sawDown := false
+	for _, pt := range downsampled {
+		if pt.L4UDPState == 0 && pt.RootCause == "TUNNEL_DOWN" && pt.L4UDPRTTMs >= 120 {
+			sawDown = true
+		}
+	}
+	if !sawDown {
+		t.Fatalf("downsampled timeline lost worst state/spike: %+v", downsampled)
+	}
+
+	_ = st.InsertTimelineEvent(TimelineEvent{TsMs: 20001, Layer: "OPS", Category: "A", Severity: "info", SiteID: "venue-a", Title: "old"})
+	_ = st.InsertTimelineEvent(TimelineEvent{TsMs: 20002, Layer: "OPS", Category: "B", Severity: "warning", SiteID: "venue-a", Title: "new"})
+	recent, err := st.QueryRecentTimelineEvents("venue-a", 20000, 21000, 1)
+	if err != nil || len(recent) != 1 || recent[0].Title != "new" {
+		t.Fatalf("QueryRecentTimelineEvents should return newest item, got %+v err=%v", recent, err)
+	}
 }

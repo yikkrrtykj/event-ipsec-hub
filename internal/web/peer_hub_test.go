@@ -32,50 +32,44 @@ type recordingAgent struct {
 	notifies  []rpc.NotifyFailoverParams
 }
 
+func writeRPCOK(out any, payload map[string]any) error {
+	b, _ := json.Marshal(payload)
+	return json.Unmarshal(b, out)
+}
+
 func (a *recordingAgent) Call(_ context.Context, method string, params any, out any) error {
 	switch method {
-	case rpc.MethodPing:
-		b, _ := json.Marshal(map[string]any{"status": "PASS"})
-		return json.Unmarshal(b, out)
 	case rpc.MethodReadSecretAudit:
 		p, _ := params.(rpc.ReadSecretAuditParams)
 		a.mu.Lock()
 		psk := a.pskBySite[p.SiteID]
 		a.mu.Unlock()
-		b, _ := json.Marshal(map[string]any{"psk": psk})
-		return json.Unmarshal(b, out)
+		return writeRPCOK(out, map[string]any{"psk": psk})
 	case rpc.MethodWriteSecret:
 		p, _ := params.(rpc.WriteSecretParams)
 		a.mu.Lock()
 		a.written = append(a.written, p)
 		a.mu.Unlock()
-		b, _ := json.Marshal(map[string]any{"status": "PASS"})
-		return json.Unmarshal(b, out)
 	case rpc.MethodApplyProfile:
 		p, _ := params.(rpc.ApplyParams)
 		a.mu.Lock()
 		a.applied = append(a.applied, p)
 		a.mu.Unlock()
-		b, _ := json.Marshal(map[string]any{"status": "PASS", "decision": "APPLY"})
-		return json.Unmarshal(b, out)
+		return writeRPCOK(out, map[string]any{"status": "PASS", "decision": "APPLY"})
 	case rpc.MethodFailoverGate:
 		p, _ := params.(rpc.FailoverGateParams)
 		a.mu.Lock()
 		a.gates = append(a.gates, p)
 		a.mu.Unlock()
-		b, _ := json.Marshal(map[string]any{"status": "PASS", "gate": map[string]any{"locked": p.Locked}})
-		return json.Unmarshal(b, out)
+		return writeRPCOK(out, map[string]any{"status": "PASS", "gate": map[string]any{"locked": p.Locked}})
 	case rpc.MethodNotifyFailover:
 		p, _ := params.(rpc.NotifyFailoverParams)
 		a.mu.Lock()
 		a.notifies = append(a.notifies, p)
 		a.mu.Unlock()
-		b, _ := json.Marshal(map[string]any{"status": "PASS", "delivered": true})
-		return json.Unmarshal(b, out)
-	default:
-		b, _ := json.Marshal(map[string]any{"status": "PASS"})
-		return json.Unmarshal(b, out)
+		return writeRPCOK(out, map[string]any{"status": "PASS", "delivered": true})
 	}
+	return writeRPCOK(out, map[string]any{"status": "PASS"})
 }
 
 func TestMergeSyncedProfileYAMLPreservesBackupHostAndShiftsNewSubnet(t *testing.T) {
@@ -280,180 +274,149 @@ func TestValidatePeerURLBlocksSSRFAndAllowsVPCPrivateIP(t *testing.T) {
 	}
 }
 
+func newTestHub(t *testing.T, agent rpc.Client) (*Server, *storage.Store, *httptest.Server, *http.Client, string) {
+	t.Helper()
+	dir := t.TempDir()
+	st, err := storage.Open(filepath.Join(dir, "web.db"))
+	if err != nil {
+		t.Fatalf("storage.Open: %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+
+	certPath := filepath.Join(dir, "cert.pem")
+	keyPath := filepath.Join(dir, "key.pem")
+	cert, err := EnsureTLSKeypair(certPath, keyPath, []string{"127.0.0.1"})
+	if err != nil {
+		t.Fatalf("EnsureTLSKeypair: %v", err)
+	}
+	srv := NewServer(Config{
+		CertPath:          certPath,
+		KeyPath:           keyPath,
+		FailoverStateFile: filepath.Join(dir, "failover.json"),
+		DemoMode:          true,
+	}, st, agent)
+	pass, _, err := srv.BootstrapAdmin()
+	if err != nil {
+		t.Fatalf("BootstrapAdmin: %v", err)
+	}
+
+	ts := httptest.NewUnstartedServer(srv.Handler())
+	ts.TLS = &tls.Config{Certificates: []tls.Certificate{cert}}
+	ts.StartTLS()
+	t.Cleanup(ts.Close)
+
+	jar, _ := cookiejar.New(nil)
+	tr := &http.Transport{TLSClientConfig: &tls.Config{InsecureSkipVerify: true}}
+	t.Cleanup(tr.CloseIdleConnections)
+	client := &http.Client{Jar: jar, Transport: tr}
+
+	body, _ := json.Marshal(map[string]any{"username": "admin", "password": pass})
+	resp, err := client.Post(ts.URL+"/api/v1/auth/login", "application/json", bytes.NewReader(body))
+	if err != nil || resp.StatusCode != http.StatusOK {
+		t.Fatalf("login failed: status=%v err=%v", resp, err)
+	}
+	_ = resp.Body.Close()
+
+	sum := sha256.Sum256(cert.Certificate[0])
+	return srv, st, ts, client, hex.EncodeToString(sum[:])
+}
+
+func doTestJSON(t *testing.T, client *http.Client, method, u string, payload any) (int, map[string]any) {
+	t.Helper()
+	var r io.Reader
+	if payload != nil {
+		b, _ := json.Marshal(payload)
+		r = bytes.NewReader(b)
+	}
+	req, _ := http.NewRequest(method, u, r)
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := client.Do(req)
+	if err != nil {
+		t.Fatalf("%s %s: %v", method, u, err)
+	}
+	defer resp.Body.Close()
+	var out map[string]any
+	_ = json.NewDecoder(resp.Body).Decode(&out)
+	return resp.StatusCode, out
+}
+
+func testSingleVenueYAML(eventID, hubID, hubIP, ifName, ispLabel, sourceIP, tunCIDR, probeTarget, extraLAN string) string {
+	extraLine := ""
+	if extraLAN != "" {
+		extraLine = "\n      - " + extraLAN
+	}
+	srcIPLine := ""
+	if sourceIP != "" {
+		srcIPLine = "\n      source_ip: " + sourceIP
+	}
+	return `schema_version: "2.0"
+event:
+  id: ` + eventID + `
+  name: Test Event
+hub:
+  id: ` + hubID + `
+  platform: ubuntu-24.04
+  public_endpoint: ` + hubIP + `
+  provider_label: Cloud
+  location_label: Region
+sites:
+  - id: venue-1
+    display_name: Venue 1
+    public_endpoint: 203.0.113.50
+    ike_identity: 203.0.113.50
+    lan_cidrs:
+      - 10.101.10.0/24` + extraLine + `
+    firewall:
+      vendor: Hillstone
+site_links:
+  - site_id: venue-1
+    secret_ref: file:/etc/ipsecvpn/secrets/venue-1.psk
+    if_id: 201
+    selector_mode: route_based
+    tunnel_local_cidr: ` + tunCIDR + `
+    outer_path:
+      interface: ` + ifName + `
+      isp_label: ` + ispLabel + srcIPLine + `
+traffic_policy:
+  allowed_site_pairs: []
+monitoring:
+  enabled: true
+  probes:
+    - site_id: venue-1
+      protocol: icmp
+      target: ` + probeTarget + `
+      path: primary
+backup:
+  enabled: false
+`
+}
+
 func TestDualHubLinkingStatusGuardAndSyncEndToEnd(t *testing.T) {
-	newHub := func(t *testing.T, agent *recordingAgent) (*Server, *storage.Store, *httptest.Server, *http.Client, string) {
-		t.Helper()
-		dir := t.TempDir()
-		st, err := storage.Open(filepath.Join(dir, "web.db"))
-		if err != nil {
-			t.Fatalf("storage.Open: %v", err)
-		}
-		t.Cleanup(func() { _ = st.Close() })
-
-		certPath := filepath.Join(dir, "cert.pem")
-		keyPath := filepath.Join(dir, "key.pem")
-		cert, err := EnsureTLSKeypair(certPath, keyPath, []string{"127.0.0.1"})
-		if err != nil {
-			t.Fatalf("EnsureTLSKeypair: %v", err)
-		}
-
-		srv := NewServer(Config{
-			CertPath:          certPath,
-			KeyPath:           keyPath,
-			FailoverStateFile: filepath.Join(dir, "failover.json"),
-			DemoMode:          true,
-		}, st, agent)
-		pass, _, err := srv.BootstrapAdmin()
-		if err != nil {
-			t.Fatalf("BootstrapAdmin: %v", err)
-		}
-
-		ts := httptest.NewUnstartedServer(srv.Handler())
-		ts.TLS = &tls.Config{Certificates: []tls.Certificate{cert}}
-		ts.StartTLS()
-		t.Cleanup(ts.Close)
-
-		jar, _ := cookiejar.New(nil)
-		tr := &http.Transport{TLSClientConfig: &tls.Config{InsecureSkipVerify: true}}
-		t.Cleanup(tr.CloseIdleConnections)
-		client := &http.Client{Jar: jar, Transport: tr}
-
-		body, _ := json.Marshal(map[string]any{"username": "admin", "password": pass})
-		resp, err := client.Post(ts.URL+"/api/v1/auth/login", "application/json", bytes.NewReader(body))
-		if err != nil || resp.StatusCode != http.StatusOK {
-			t.Fatalf("login failed: status=%v err=%v", resp, err)
-		}
-		_ = resp.Body.Close()
-
-		sum := sha256.Sum256(cert.Certificate[0])
-		return srv, st, ts, client, hex.EncodeToString(sum[:])
-	}
-
-	reqJSON := func(t *testing.T, client *http.Client, method, u string, payload any) (int, map[string]any) {
-		t.Helper()
-		var r io.Reader
-		if payload != nil {
-			b, _ := json.Marshal(payload)
-			r = bytes.NewReader(b)
-		}
-		req, _ := http.NewRequest(method, u, r)
-		req.Header.Set("Content-Type", "application/json")
-		resp, err := client.Do(req)
-		if err != nil {
-			t.Fatalf("%s %s: %v", method, u, err)
-		}
-		defer resp.Body.Close()
-		var out map[string]any
-		_ = json.NewDecoder(resp.Body).Decode(&out)
-		return resp.StatusCode, out
-	}
-
 	pskHex := "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
 	agentA := &recordingAgent{pskBySite: map[string]string{"venue-1": pskHex}}
 	agentB := &recordingAgent{}
-	_, stB, tsB, clientB, fpB := newHub(t, agentB)
-	_, _, tsA, clientA, _ := newHub(t, agentA)
+	_, stB, tsB, clientB, fpB := newTestHub(t, agentB)
+	_, _, tsA, clientA, _ := newTestHub(t, agentA)
 
 	// Unpaired peer endpoint must reject unauthenticated / disabled requests.
-	unpairedCode, _ := reqJSON(t, clientA, http.MethodGet, tsB.URL+"/api/v1/peer-sync/status", nil)
+	unpairedCode, _ := doTestJSON(t, clientA, http.MethodGet, tsB.URL+"/api/v1/peer-sync/status", nil)
 	if unpairedCode != http.StatusForbidden {
 		t.Fatalf("expected 403 when peer linking disabled, got %d", unpairedCode)
 	}
 
 	// Seed profiles on Primary A (198.51.100.10, 169.254.201.1/30) and Backup B (203.0.113.20, 169.254.202.1/30)
-	yamlA := `schema_version: "2.0"
-event:
-  id: event-dual
-  name: Dual Hub Event
-hub:
-  id: hub-a
-  platform: ubuntu-24.04
-  public_endpoint: 198.51.100.10
-  provider_label: Tencent-CVM
-  location_label: Guangzhou
-sites:
-  - id: venue-1
-    display_name: Venue 1
-    public_endpoint: 203.0.113.50
-    ike_identity: 203.0.113.50
-    lan_cidrs:
-      - 10.101.10.0/24
-      - 10.101.20.0/24
-    firewall:
-      vendor: Hillstone
-site_links:
-  - site_id: venue-1
-    secret_ref: file:/etc/ipsecvpn/secrets/venue-1.psk
-    if_id: 201
-    selector_mode: route_based
-    tunnel_local_cidr: 169.254.201.1/30
-    outer_path:
-      interface: eth0
-      isp_label: Primary-BGP
-      source_ip: 10.0.1.10
-traffic_policy:
-  allowed_site_pairs: []
-monitoring:
-  enabled: true
-  probes:
-    - site_id: venue-1
-      protocol: icmp
-      target: 169.254.201.2
-      path: primary
-backup:
-  enabled: false
-`
-	yamlB := `schema_version: "2.0"
-event:
-  id: event-dual
-  name: Dual Hub Event
-hub:
-  id: hub-b
-  platform: ubuntu-24.04
-  public_endpoint: 203.0.113.20
-  provider_label: Alibaba-ECS
-  location_label: Shanghai
-sites:
-  - id: venue-1
-    display_name: Venue 1
-    public_endpoint: 203.0.113.50
-    ike_identity: 203.0.113.50
-    lan_cidrs:
-      - 10.101.10.0/24
-    firewall:
-      vendor: Hillstone
-site_links:
-  - site_id: venue-1
-    secret_ref: file:/etc/ipsecvpn/secrets/venue-1.psk
-    if_id: 201
-    selector_mode: route_based
-    tunnel_local_cidr: 169.254.202.1/30
-    outer_path:
-      interface: ens3
-      isp_label: Backup-BGP
-      source_ip: 10.0.2.20
-traffic_policy:
-  allowed_site_pairs: []
-monitoring:
-  enabled: true
-  probes:
-    - site_id: venue-1
-      protocol: icmp
-      target: 169.254.202.2
-      path: primary
-backup:
-  enabled: false
-`
-	if c, out := reqJSON(t, clientA, http.MethodPost, tsA.URL+"/api/v1/profiles", map[string]any{"yaml_content": yamlA, "hub_role": "primary", "activate": true}); c != 200 {
+	yamlA := testSingleVenueYAML("event-dual", "hub-a", "198.51.100.10", "eth0", "Primary-BGP", "10.0.1.10", "169.254.201.1/30", "169.254.201.2", "10.101.20.0/24")
+	yamlB := testSingleVenueYAML("event-dual", "hub-b", "203.0.113.20", "ens3", "Backup-BGP", "10.0.2.20", "169.254.202.1/30", "169.254.202.2", "")
+	if c, out := doTestJSON(t, clientA, http.MethodPost, tsA.URL+"/api/v1/profiles", map[string]any{"yaml_content": yamlA, "hub_role": "primary", "activate": true}); c != 200 {
 		t.Fatalf("save profile A failed: %d %+v", c, out)
 	}
-	if c, out := reqJSON(t, clientB, http.MethodPost, tsB.URL+"/api/v1/profiles", map[string]any{"yaml_content": yamlB, "hub_role": "backup", "activate": true}); c != 200 {
+	if c, out := doTestJSON(t, clientB, http.MethodPost, tsB.URL+"/api/v1/profiles", map[string]any{"yaml_content": yamlB, "hub_role": "backup", "activate": true}); c != 200 {
 		t.Fatalf("save profile B failed: %d %+v", c, out)
 	}
-	_, _ = reqJSON(t, clientB, http.MethodPost, tsB.URL+"/api/v1/failover/set-role", map[string]any{"role": "backup"})
+	_, _ = doTestJSON(t, clientB, http.MethodPost, tsB.URL+"/api/v1/failover/set-role", map[string]any{"role": "backup"})
 
 	// Pair A -> B with generated token and pinned TLS leaf cert SHA-256 of B
-	code, putA := reqJSON(t, clientA, http.MethodPut, tsA.URL+"/api/v1/peer-hub", map[string]any{
+	code, putA := doTestJSON(t, clientA, http.MethodPut, tsA.URL+"/api/v1/peer-hub", map[string]any{
 		"enabled":            true,
 		"peer_name":          "Backup-Ali",
 		"peer_url":           tsB.URL,
@@ -467,7 +430,7 @@ backup:
 	if _, leaked := putA["shared_token"]; leaked {
 		t.Fatal("shared_token field must not be exposed")
 	}
-	code, _ = reqJSON(t, clientB, http.MethodPut, tsB.URL+"/api/v1/peer-hub", map[string]any{
+	code, _ = doTestJSON(t, clientB, http.MethodPut, tsB.URL+"/api/v1/peer-hub", map[string]any{
 		"enabled":      true,
 		"peer_name":    "Primary-Tencent",
 		"peer_url":     tsA.URL,
@@ -478,7 +441,7 @@ backup:
 	}
 
 	// Ensure GET /api/v1/peer-hub masks token
-	_, gotCfgA := reqJSON(t, clientA, http.MethodGet, tsA.URL+"/api/v1/peer-hub", nil)
+	_, gotCfgA := doTestJSON(t, clientA, http.MethodGet, tsA.URL+"/api/v1/peer-hub", nil)
 	if gotCfgA["has_token"] != true || gotCfgA["shared_token"] != nil {
 		t.Fatalf("expected masked config without raw token, got %+v", gotCfgA)
 	}
@@ -492,6 +455,19 @@ backup:
 	}
 	_ = badResp.Body.Close()
 
+	// Stale sample (>90s old) -> healthy_for_takeover must be false even if states=1
+	_ = stB.InsertMetricSample(storage.MetricSample{
+		TsMs:         time.Now().Add(-120 * time.Second).UnixMilli(),
+		SiteID:       "venue-1",
+		L1OuterState: 1, L1OuterRTTMs: 22,
+		L2IKEState:   1, L2ChildState: 1,
+		L4UDPState:   1, L4UDPRTTMs: 23,
+	})
+	_, staleSt := doTestJSON(t, clientA, http.MethodGet, tsA.URL+"/api/v1/peer-hub/status", nil)
+	if staleSt["peer"].(map[string]any)["healthy_for_takeover"] != false {
+		t.Fatalf("expected stale sample (>90s) to block healthy_for_takeover, got %+v", staleSt)
+	}
+
 	// Backup B has offline tunnel -> switch-backup on A must block with 409 REJECT_PEER_NOT_READY
 	_ = stB.InsertMetricSample(storage.MetricSample{
 		TsMs:         time.Now().UnixMilli(),
@@ -500,18 +476,18 @@ backup:
 		L2IKEState:   0, L2ChildState: 0,
 		L4UDPState:   0,
 	})
-	_, peerSt := reqJSON(t, clientA, http.MethodGet, tsA.URL+"/api/v1/peer-hub/status", nil)
+	_, peerSt := doTestJSON(t, clientA, http.MethodGet, tsA.URL+"/api/v1/peer-hub/status", nil)
 	if peerSt["reachable"] != true || peerSt["peer"].(map[string]any)["healthy_for_takeover"] != false {
 		t.Fatalf("expected reachable unhealthy peer status, got %+v", peerSt)
 	}
-	swBlockCode, swBlockBody := reqJSON(t, clientA, http.MethodPost, tsA.URL+"/api/v1/failover/switch-backup", map[string]any{
+	swBlockCode, swBlockBody := doTestJSON(t, clientA, http.MethodPost, tsA.URL+"/api/v1/failover/switch-backup", map[string]any{
 		"reason": "test_guard", "apply_gate": true,
 	})
 	if swBlockCode != http.StatusConflict || swBlockBody["action"] != "REJECT_PEER_NOT_READY" {
 		t.Fatalf("expected 409 REJECT_PEER_NOT_READY, got %d %+v", swBlockCode, swBlockBody)
 	}
 
-	// Backup B becomes healthy -> switch-backup on A succeeds (200)
+	// Fresh UP sample with non-empty collect_error -> healthy_for_takeover must still be false
 	_ = stB.InsertMetricSample(storage.MetricSample{
 		TsMs:         time.Now().UnixMilli(),
 		SiteID:       "venue-1",
@@ -519,7 +495,15 @@ backup:
 		L2IKEState:   1, L2ChildState: 1,
 		L4UDPState:   1, L4UDPRTTMs: 23,
 	})
-	swOKCode, swOKBody := reqJSON(t, clientA, http.MethodPost, tsA.URL+"/api/v1/failover/switch-backup", map[string]any{
+	_ = stB.SetKV("collect_error", "vici socket timeout")
+	_, errSt := doTestJSON(t, clientA, http.MethodGet, tsA.URL+"/api/v1/peer-hub/status", nil)
+	if errSt["peer"].(map[string]any)["healthy_for_takeover"] != false {
+		t.Fatalf("expected collect_error to block healthy_for_takeover, got %+v", errSt)
+	}
+	_ = stB.SetKV("collect_error", "")
+
+	// Backup B becomes healthy -> switch-backup on A succeeds (200)
+	swOKCode, swOKBody := doTestJSON(t, clientA, http.MethodPost, tsA.URL+"/api/v1/failover/switch-backup", map[string]any{
 		"reason": "backup_verified", "apply_gate": false,
 	})
 	if swOKCode != http.StatusOK || swOKBody["action"] != "SWITCH_TO_BACKUP" {
@@ -527,7 +511,7 @@ backup:
 	}
 
 	// Smart Config Sync Primary A -> Backup B (with PSK sync + live apply)
-	syncCode, syncBody := reqJSON(t, clientA, http.MethodPost, tsA.URL+"/api/v1/peer-hub/sync-profile", map[string]any{
+	syncCode, syncBody := doTestJSON(t, clientA, http.MethodPost, tsA.URL+"/api/v1/peer-hub/sync-profile", map[string]any{
 		"sync_psks":  true,
 		"apply_live": true,
 	})
@@ -554,145 +538,36 @@ backup:
 }
 
 func TestAutoFailoverWatcherSwitchesAfterThresholdAndLocksGate(t *testing.T) {
-	newHub := func(t *testing.T, agent *recordingAgent) (*Server, *storage.Store, *httptest.Server, *http.Client, string) {
-		t.Helper()
-		dir := t.TempDir()
-		st, err := storage.Open(filepath.Join(dir, "web.db"))
-		if err != nil {
-			t.Fatalf("storage.Open: %v", err)
-		}
-		t.Cleanup(func() { _ = st.Close() })
-
-		certPath := filepath.Join(dir, "cert.pem")
-		keyPath := filepath.Join(dir, "key.pem")
-		cert, err := EnsureTLSKeypair(certPath, keyPath, []string{"127.0.0.1"})
-		if err != nil {
-			t.Fatalf("EnsureTLSKeypair: %v", err)
-		}
-
-		srv := NewServer(Config{
-			CertPath:          certPath,
-			KeyPath:           keyPath,
-			FailoverStateFile: filepath.Join(dir, "failover.json"),
-			DemoMode:          true,
-		}, st, agent)
-		pass, _, err := srv.BootstrapAdmin()
-		if err != nil {
-			t.Fatalf("BootstrapAdmin: %v", err)
-		}
-
-		ts := httptest.NewUnstartedServer(srv.Handler())
-		ts.TLS = &tls.Config{Certificates: []tls.Certificate{cert}}
-		ts.StartTLS()
-		t.Cleanup(ts.Close)
-
-		jar, _ := cookiejar.New(nil)
-		tr := &http.Transport{TLSClientConfig: &tls.Config{InsecureSkipVerify: true}}
-		t.Cleanup(tr.CloseIdleConnections)
-		client := &http.Client{Jar: jar, Transport: tr}
-
-		body, _ := json.Marshal(map[string]any{"username": "admin", "password": pass})
-		resp, err := client.Post(ts.URL+"/api/v1/auth/login", "application/json", bytes.NewReader(body))
-		if err != nil || resp.StatusCode != http.StatusOK {
-			t.Fatalf("login failed: %v %v", resp, err)
-		}
-		_ = resp.Body.Close()
-
-		sum := sha256.Sum256(cert.Certificate[0])
-		return srv, st, ts, client, hex.EncodeToString(sum[:])
-	}
-
-	reqJSON := func(t *testing.T, client *http.Client, method, u string, payload any) (int, map[string]any) {
-		t.Helper()
-		var r io.Reader
-		if payload != nil {
-			b, _ := json.Marshal(payload)
-			r = bytes.NewReader(b)
-		}
-		req, _ := http.NewRequest(method, u, r)
-		req.Header.Set("Content-Type", "application/json")
-		resp, err := client.Do(req)
-		if err != nil {
-			t.Fatalf("%s %s: %v", method, u, err)
-		}
-		defer resp.Body.Close()
-		var out map[string]any
-		_ = json.NewDecoder(resp.Body).Decode(&out)
-		return resp.StatusCode, out
-	}
-
 	agentA := &recordingAgent{}
 	agentB := &recordingAgent{}
-	srvA, stA, tsA, clientA, _ := newHub(t, agentA)
-	_, stB, tsB, clientB, fpB := newHub(t, agentB)
+	srvA, stA, tsA, clientA, _ := newTestHub(t, agentA)
+	_, stB, tsB, clientB, fpB := newTestHub(t, agentB)
 
-	yamlBase := func(hubID, hubIP, tunCIDR, probeTarget string) string {
-		return `schema_version: "2.0"
-event:
-  id: auto-fo-test
-  name: Auto Failover Test
-hub:
-  id: ` + hubID + `
-  platform: ubuntu-24.04
-  public_endpoint: ` + hubIP + `
-  provider_label: Cloud
-  location_label: Region
-sites:
-  - id: venue-1
-    display_name: Venue 1
-    public_endpoint: 203.0.113.50
-    ike_identity: 203.0.113.50
-    lan_cidrs:
-      - 10.101.10.0/24
-    firewall:
-      vendor: Hillstone
-site_links:
-  - site_id: venue-1
-    secret_ref: file:/etc/ipsecvpn/secrets/venue-1.psk
-    if_id: 201
-    selector_mode: route_based
-    tunnel_local_cidr: ` + tunCIDR + `
-    outer_path:
-      interface: eth0
-      isp_label: ISP
-traffic_policy:
-  allowed_site_pairs: []
-monitoring:
-  enabled: true
-  probes:
-    - site_id: venue-1
-      protocol: icmp
-      target: ` + probeTarget + `
-      path: primary
-backup:
-  enabled: false
-`
-	}
-	if c, _ := reqJSON(t, clientA, http.MethodPost, tsA.URL+"/api/v1/profiles", map[string]any{"yaml_content": yamlBase("hub-a", "198.51.100.10", "169.254.201.1/30", "169.254.201.2"), "hub_role": "primary", "activate": true}); c != 200 {
+	if c, _ := doTestJSON(t, clientA, http.MethodPost, tsA.URL+"/api/v1/profiles", map[string]any{"yaml_content": testSingleVenueYAML("auto-fo-test", "hub-a", "198.51.100.10", "eth0", "ISP", "", "169.254.201.1/30", "169.254.201.2", ""), "hub_role": "primary", "activate": true}); c != 200 {
 		t.Fatal("save A profile failed")
 	}
-	if c, _ := reqJSON(t, clientB, http.MethodPost, tsB.URL+"/api/v1/profiles", map[string]any{"yaml_content": yamlBase("hub-b", "203.0.113.20", "169.254.202.1/30", "169.254.202.2"), "hub_role": "backup", "activate": true}); c != 200 {
+	if c, _ := doTestJSON(t, clientB, http.MethodPost, tsB.URL+"/api/v1/profiles", map[string]any{"yaml_content": testSingleVenueYAML("auto-fo-test", "hub-b", "203.0.113.20", "eth0", "ISP", "", "169.254.202.1/30", "169.254.202.2", ""), "hub_role": "backup", "activate": true}); c != 200 {
 		t.Fatal("save B profile failed")
 	}
-	_, _ = reqJSON(t, clientB, http.MethodPost, tsB.URL+"/api/v1/failover/set-role", map[string]any{"role": "backup"})
+	_, _ = doTestJSON(t, clientB, http.MethodPost, tsB.URL+"/api/v1/failover/set-role", map[string]any{"role": "backup"})
 
 	// Pair A -> B with Auto-Failover enabled (threshold 3, interval 10s, apply gate true)
-	cPut, putA := reqJSON(t, clientA, http.MethodPut, tsA.URL+"/api/v1/peer-hub", map[string]any{
-		"enabled":                   true,
-		"peer_name":                 "Backup-Cloud",
-		"peer_url":                  tsB.URL,
-		"generate_token":            true,
-		"pinned_cert_sha256":        fpB,
-		"auto_failover_enabled":     true,
+	cPut, putA := doTestJSON(t, clientA, http.MethodPut, tsA.URL+"/api/v1/peer-hub", map[string]any{
+		"enabled":                    true,
+		"peer_name":                  "Backup-Cloud",
+		"peer_url":                   tsB.URL,
+		"generate_token":             true,
+		"pinned_cert_sha256":         fpB,
+		"auto_failover_enabled":      true,
 		"auto_failover_interval_sec": 10,
-		"auto_failover_threshold":   3,
-		"auto_failover_apply_gate":  true,
+		"auto_failover_threshold":    3,
+		"auto_failover_apply_gate":   true,
 	})
 	tok, _ := putA["generated_token"].(string)
 	if cPut != 200 || tok == "" || putA["auto_failover_enabled"] != true {
 		t.Fatalf("PUT peer-hub auto-failover failed: %d %+v", cPut, putA)
 	}
-	if cB, _ := reqJSON(t, clientB, http.MethodPut, tsB.URL+"/api/v1/peer-hub", map[string]any{
+	if cB, _ := doTestJSON(t, clientB, http.MethodPut, tsB.URL+"/api/v1/peer-hub", map[string]any{
 		"enabled":      true,
 		"peer_name":    "Primary-Cloud",
 		"peer_url":     tsA.URL,
@@ -715,16 +590,19 @@ backup:
 		})
 	}
 
-	baseT := time.Now().Add(-5 * time.Minute)
+	baseT := time.Now().Add(-75 * time.Second)
 	// Before samples arrive (all -1), watcher must SKIP_UNVERIFIED instead of false-triggering.
 	if out, err := srvA.runAutoFailoverOnce(context.Background(), baseT); err != nil || out["action"] != "SKIP_UNVERIFIED" {
 		t.Fatalf("expected SKIP_UNVERIFIED before samples, got %+v err=%v", out, err)
 	}
 
-	// Case 1: Brief glitch (1 failure) then primary recovers -> resets failures, no switch.
+	// Case 1: Brief glitch (1 failure), duplicate tick skipped safely, then primary recovers -> resets failures.
 	seedSample(stA, baseT.Add(time.Second), false)
 	if out, err := srvA.runAutoFailoverOnce(context.Background(), baseT.Add(time.Second)); err != nil || out["action"] != "DEGRADED_OBSERVING" {
 		t.Fatalf("expected DEGRADED_OBSERVING on tick 1, got %+v err=%v", out, err)
+	}
+	if out, err := srvA.runAutoFailoverOnce(context.Background(), baseT.Add(1500*time.Millisecond)); err != nil || out["action"] != "SKIP_NO_NEW_SAMPLE" {
+		t.Fatalf("expected SKIP_NO_NEW_SAMPLE when no new sample arrived, got %+v err=%v", out, err)
 	}
 	seedSample(stA, baseT.Add(2*time.Second), true)
 	if out, err := srvA.runAutoFailoverOnce(context.Background(), baseT.Add(2*time.Second)); err != nil || out["action"] != "KEEP_PRIMARY" {
@@ -732,10 +610,12 @@ backup:
 	}
 
 	// Case 2: Both Primary AND Backup unhealthy for 3 ticks -> ALERT_BOTH_UNHEALTHY, XFRM gate NOT locked.
-	seedSample(stA, baseT.Add(10*time.Second), false)
 	seedSample(stB, baseT.Add(10*time.Second), false)
-	_, _ = srvA.runAutoFailoverOnce(context.Background(), baseT.Add(10*time.Second))
-	_, _ = srvA.runAutoFailoverOnce(context.Background(), baseT.Add(20*time.Second))
+	for _, off := range []time.Duration{10 * time.Second, 20 * time.Second} {
+		seedSample(stA, baseT.Add(off), false)
+		_, _ = srvA.runAutoFailoverOnce(context.Background(), baseT.Add(off))
+	}
+	seedSample(stA, baseT.Add(30*time.Second), false)
 	bothOut, err := srvA.runAutoFailoverOnce(context.Background(), baseT.Add(30*time.Second))
 	if err != nil || bothOut["action"] != "ALERT_BOTH_UNHEALTHY" {
 		t.Fatalf("expected ALERT_BOTH_UNHEALTHY when both unhealthy, got %+v err=%v", bothOut, err)
@@ -745,15 +625,17 @@ backup:
 	}
 
 	// Reset Primary back to PRIMARY_ACTIVE via force failback.
-	if fbCode, _ := reqJSON(t, clientA, http.MethodPost, tsA.URL+"/api/v1/failover/failback", map[string]any{"force": true, "apply_gate": false}); fbCode != 200 {
+	if fbCode, _ := doTestJSON(t, clientA, http.MethodPost, tsA.URL+"/api/v1/failover/failback", map[string]any{"force": true, "apply_gate": false}); fbCode != 200 {
 		t.Fatalf("reset failback failed: %d", fbCode)
 	}
 
 	// Case 3: Backup B healthy, Primary stays down past reconnect threshold (3 checks) -> AUTO_FAILOVER_TO_BACKUP + Gate lock + Feishu notify.
 	seedSample(stB, baseT.Add(40*time.Second), true)
-	seedSample(stA, baseT.Add(40*time.Second), false)
-	_, _ = srvA.runAutoFailoverOnce(context.Background(), baseT.Add(40*time.Second))
-	_, _ = srvA.runAutoFailoverOnce(context.Background(), baseT.Add(50*time.Second))
+	for _, off := range []time.Duration{40 * time.Second, 50 * time.Second} {
+		seedSample(stA, baseT.Add(off), false)
+		_, _ = srvA.runAutoFailoverOnce(context.Background(), baseT.Add(off))
+	}
+	seedSample(stA, baseT.Add(60*time.Second), false)
 	swOut, err := srvA.runAutoFailoverOnce(context.Background(), baseT.Add(60*time.Second))
 	if err != nil || swOut["action"] != "SWITCH_TO_BACKUP" {
 		t.Fatalf("expected SWITCH_TO_BACKUP on threshold 3, got %+v err=%v", swOut, err)
@@ -777,124 +659,17 @@ backup:
 }
 
 func TestAutoFailoverSoftDegradationAndBackupQualityGuard(t *testing.T) {
-	newHub := func(t *testing.T, agent *recordingAgent) (*Server, *storage.Store, *httptest.Server, *http.Client, string) {
-		t.Helper()
-		dir := t.TempDir()
-		st, err := storage.Open(filepath.Join(dir, "web.db"))
-		if err != nil {
-			t.Fatalf("storage.Open: %v", err)
-		}
-		t.Cleanup(func() { _ = st.Close() })
-
-		certPath := filepath.Join(dir, "cert.pem")
-		keyPath := filepath.Join(dir, "key.pem")
-		cert, err := EnsureTLSKeypair(certPath, keyPath, []string{"127.0.0.1"})
-		if err != nil {
-			t.Fatalf("EnsureTLSKeypair: %v", err)
-		}
-		srv := NewServer(Config{
-			CertPath:          certPath,
-			KeyPath:           keyPath,
-			FailoverStateFile: filepath.Join(dir, "failover.json"),
-			DemoMode:          true,
-		}, st, agent)
-		pass, _, err := srv.BootstrapAdmin()
-		if err != nil {
-			t.Fatalf("BootstrapAdmin: %v", err)
-		}
-		ts := httptest.NewUnstartedServer(srv.Handler())
-		ts.TLS = &tls.Config{Certificates: []tls.Certificate{cert}}
-		ts.StartTLS()
-		t.Cleanup(ts.Close)
-
-		jar, _ := cookiejar.New(nil)
-		tr := &http.Transport{TLSClientConfig: &tls.Config{InsecureSkipVerify: true}}
-		t.Cleanup(tr.CloseIdleConnections)
-		client := &http.Client{Jar: jar, Transport: tr}
-
-		body, _ := json.Marshal(map[string]any{"username": "admin", "password": pass})
-		resp, err := client.Post(ts.URL+"/api/v1/auth/login", "application/json", bytes.NewReader(body))
-		if err != nil || resp.StatusCode != http.StatusOK {
-			t.Fatalf("login failed: %v %v", resp, err)
-		}
-		_ = resp.Body.Close()
-
-		sum := sha256.Sum256(cert.Certificate[0])
-		return srv, st, ts, client, hex.EncodeToString(sum[:])
-	}
-
-	reqJSON := func(t *testing.T, client *http.Client, method, u string, payload any) (int, map[string]any) {
-		t.Helper()
-		var r io.Reader
-		if payload != nil {
-			b, _ := json.Marshal(payload)
-			r = bytes.NewReader(b)
-		}
-		req, _ := http.NewRequest(method, u, r)
-		req.Header.Set("Content-Type", "application/json")
-		resp, err := client.Do(req)
-		if err != nil {
-			t.Fatalf("%s %s: %v", method, u, err)
-		}
-		defer resp.Body.Close()
-		var out map[string]any
-		_ = json.NewDecoder(resp.Body).Decode(&out)
-		return resp.StatusCode, out
-	}
-
 	agentA := &recordingAgent{}
 	agentB := &recordingAgent{}
-	srvA, stA, tsA, clientA, _ := newHub(t, agentA)
-	_, stB, tsB, clientB, fpB := newHub(t, agentB)
+	srvA, stA, tsA, clientA, _ := newTestHub(t, agentA)
+	_, stB, tsB, clientB, fpB := newTestHub(t, agentB)
 
-	yamlBase := func(hubID, hubIP, tunCIDR, probeTarget string) string {
-		return `schema_version: "2.0"
-event:
-  id: soft-fo-test
-  name: Soft Failover Test
-hub:
-  id: ` + hubID + `
-  platform: ubuntu-24.04
-  public_endpoint: ` + hubIP + `
-  provider_label: Cloud
-  location_label: Region
-sites:
-  - id: venue-1
-    display_name: Venue 1
-    public_endpoint: 203.0.113.50
-    ike_identity: 203.0.113.50
-    lan_cidrs:
-      - 10.101.10.0/24
-    firewall:
-      vendor: Hillstone
-site_links:
-  - site_id: venue-1
-    secret_ref: file:/etc/ipsecvpn/secrets/venue-1.psk
-    if_id: 201
-    selector_mode: route_based
-    tunnel_local_cidr: ` + tunCIDR + `
-    outer_path:
-      interface: eth0
-      isp_label: ISP
-traffic_policy:
-  allowed_site_pairs: []
-monitoring:
-  enabled: true
-  probes:
-    - site_id: venue-1
-      protocol: icmp
-      target: ` + probeTarget + `
-      path: primary
-backup:
-  enabled: false
-`
-	}
-	_, _ = reqJSON(t, clientA, http.MethodPost, tsA.URL+"/api/v1/profiles", map[string]any{"yaml_content": yamlBase("hub-a", "198.51.100.10", "169.254.201.1/30", "169.254.201.2"), "hub_role": "primary", "activate": true})
-	_, _ = reqJSON(t, clientB, http.MethodPost, tsB.URL+"/api/v1/profiles", map[string]any{"yaml_content": yamlBase("hub-b", "203.0.113.20", "169.254.202.1/30", "169.254.202.2"), "hub_role": "backup", "activate": true})
-	_, _ = reqJSON(t, clientB, http.MethodPost, tsB.URL+"/api/v1/failover/set-role", map[string]any{"role": "backup"})
+	_, _ = doTestJSON(t, clientA, http.MethodPost, tsA.URL+"/api/v1/profiles", map[string]any{"yaml_content": testSingleVenueYAML("soft-fo-test", "hub-a", "198.51.100.10", "eth0", "ISP", "", "169.254.201.1/30", "169.254.201.2", ""), "hub_role": "primary", "activate": true})
+	_, _ = doTestJSON(t, clientB, http.MethodPost, tsB.URL+"/api/v1/profiles", map[string]any{"yaml_content": testSingleVenueYAML("soft-fo-test", "hub-b", "203.0.113.20", "eth0", "ISP", "", "169.254.202.1/30", "169.254.202.2", ""), "hub_role": "backup", "activate": true})
+	_, _ = doTestJSON(t, clientB, http.MethodPost, tsB.URL+"/api/v1/failover/set-role", map[string]any{"role": "backup"})
 
 	// Pair A -> B with soft degradation enabled (loss >= 15%, rtt >= 200ms, jitter >= 60ms, threshold 2)
-	cPut, putA := reqJSON(t, clientA, http.MethodPut, tsA.URL+"/api/v1/peer-hub", map[string]any{
+	cPut, putA := doTestJSON(t, clientA, http.MethodPut, tsA.URL+"/api/v1/peer-hub", map[string]any{
 		"enabled":                       true,
 		"peer_name":                     "Backup-Cloud",
 		"peer_url":                      tsB.URL,
@@ -913,7 +688,7 @@ backup:
 	if cPut != 200 || tok == "" || putA["auto_failover_degrade_enabled"] != true {
 		t.Fatalf("PUT peer-hub soft-degrade failed: %d %+v", cPut, putA)
 	}
-	_, _ = reqJSON(t, clientB, http.MethodPut, tsB.URL+"/api/v1/peer-hub", map[string]any{
+	_, _ = doTestJSON(t, clientB, http.MethodPut, tsB.URL+"/api/v1/peer-hub", map[string]any{
 		"enabled":      true,
 		"peer_name":    "Primary-Cloud",
 		"peer_url":     tsA.URL,
@@ -938,6 +713,7 @@ backup:
 	if out, _ := srvA.runAutoFailoverOnce(context.Background(), now.Add(-15*time.Second)); out["action"] != "DEGRADED_OBSERVING" {
 		t.Fatalf("expected DEGRADED_OBSERVING on tick 1, got %+v", out)
 	}
+	seedQuality(stA, now.Add(-5*time.Second), 0.25, 30, 35)
 	outGuard, err := srvA.runAutoFailoverOnce(context.Background(), now.Add(-5*time.Second))
 	if err != nil || outGuard["action"] != "ALERT_BOTH_UNHEALTHY" {
 		t.Fatalf("expected ALERT_BOTH_UNHEALTHY when backup is also degraded, got %+v err=%v", outGuard, err)
@@ -947,12 +723,13 @@ backup:
 	}
 
 	// Reset Primary back to PRIMARY_ACTIVE
-	_, _ = reqJSON(t, clientA, http.MethodPost, tsA.URL+"/api/v1/failover/failback", map[string]any{"force": true, "apply_gate": false})
+	_, _ = doTestJSON(t, clientA, http.MethodPost, tsA.URL+"/api/v1/failover/failback", map[string]any{"force": true, "apply_gate": false})
 
 	// Case 2: Primary has 25% loss, Backup is clean (1% loss) -> switches to Backup + locks XFRM gate!
-	seedQuality(stA, now.Add(-4*time.Second), 0.25, 30, 35)
 	seedQuality(stB, now.Add(-4*time.Second), 0.01, 22, 25)
+	seedQuality(stA, now.Add(-4*time.Second), 0.25, 30, 35)
 	_, _ = srvA.runAutoFailoverOnce(context.Background(), now.Add(-4*time.Second))
+	seedQuality(stA, now.Add(-3*time.Second), 0.25, 30, 35)
 	outLossSw, err := srvA.runAutoFailoverOnce(context.Background(), now.Add(-3*time.Second))
 	if err != nil || outLossSw["action"] != "SWITCH_TO_BACKUP" {
 		t.Fatalf("expected SWITCH_TO_BACKUP on sustained 25%% loss vs clean backup, got %+v err=%v", outLossSw, err)
@@ -962,20 +739,21 @@ backup:
 	}
 
 	// Reset Primary back to PRIMARY_ACTIVE
-	_, _ = reqJSON(t, clientA, http.MethodPost, tsA.URL+"/api/v1/failover/failback", map[string]any{"force": true, "apply_gate": false})
+	_, _ = doTestJSON(t, clientA, http.MethodPost, tsA.URL+"/api/v1/failover/failback", map[string]any{"force": true, "apply_gate": false})
 
 	// Case 3: Primary has high jitter (avg 30ms, P95 110ms -> jitter 80ms >= 60ms), Backup steady (jitter 5ms) -> switches!
-	seedQuality(stA, now.Add(-2*time.Second), 0, 30, 110)
 	seedQuality(stB, now.Add(-2*time.Second), 0, 25, 30)
+	seedQuality(stA, now.Add(-2*time.Second), 0, 30, 110)
 	_, _ = srvA.runAutoFailoverOnce(context.Background(), now.Add(-2*time.Second))
+	seedQuality(stA, now.Add(-1*time.Second), 0, 30, 110)
 	outJitterSw, err := srvA.runAutoFailoverOnce(context.Background(), now.Add(-1*time.Second))
 	if err != nil || outJitterSw["action"] != "SWITCH_TO_BACKUP" {
 		t.Fatalf("expected SWITCH_TO_BACKUP on sustained high jitter, got %+v err=%v", outJitterSw, err)
 	}
 
 	// Case 4: Disable soft-degradation option -> 25% loss with UP tunnel must KEEP_PRIMARY!
-	_, _ = reqJSON(t, clientA, http.MethodPost, tsA.URL+"/api/v1/failover/failback", map[string]any{"force": true, "apply_gate": false})
-	_, _ = reqJSON(t, clientA, http.MethodPut, tsA.URL+"/api/v1/peer-hub", map[string]any{
+	_, _ = doTestJSON(t, clientA, http.MethodPost, tsA.URL+"/api/v1/failover/failback", map[string]any{"force": true, "apply_gate": false})
+	_, _ = doTestJSON(t, clientA, http.MethodPut, tsA.URL+"/api/v1/peer-hub", map[string]any{
 		"enabled":                       true,
 		"peer_name":                     "Backup-Cloud",
 		"peer_url":                      tsB.URL,

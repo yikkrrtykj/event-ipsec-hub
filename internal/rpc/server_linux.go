@@ -7,6 +7,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"time"
 
 	"golang.org/x/sys/unix"
 
@@ -51,14 +52,18 @@ func (s *Server) Serve(ctx context.Context) error {
 		_ = ln.Close()
 	}()
 
+	backoff := 5 * time.Millisecond
 	for {
 		conn, err := ln.Accept()
 		if err != nil {
 			if ctx.Err() != nil {
 				return nil
 			}
+			time.Sleep(backoff)
+			backoff = min(backoff*2, 100*time.Millisecond)
 			continue
 		}
+		backoff = 5 * time.Millisecond
 		if err := s.verifyPeer(conn); err != nil {
 			_ = conn.Close()
 			continue

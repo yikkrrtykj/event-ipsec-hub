@@ -2,8 +2,9 @@
 import { onMounted, ref, watch } from 'vue'
 import { Copy, Download, FileCode2 } from 'lucide-vue-next'
 import { api, downloadTextFile } from '../api'
+import { useCopyFeedback } from '../composables'
 import { t } from '../i18n'
-import { copyToClipboard, toast } from '../toast'
+import { toast } from '../toast'
 
 const props = defineProps<{ initialSite?: string }>()
 
@@ -15,7 +16,7 @@ const includePSK = ref(true)
 const filename = ref('')
 const content = ref('')
 const errMsg = ref('')
-const copied = ref(false)
+const { copiedKey, copy } = useCopyFeedback()
 
 async function load() {
   const res = await api('/api/v1/profiles')
@@ -49,7 +50,7 @@ watch(() => props.initialSite, (v) => {
 
 async function generate() {
   errMsg.value = ''
-  copied.value = false
+  copiedKey.value = ''
   try {
     const res = await api(`/api/v1/profiles/${encodeURIComponent(profileId.value)}/export-peer`, {
       method: 'POST',
@@ -69,11 +70,8 @@ async function generate() {
 }
 
 async function copyText() {
-  if (!content.value) return
-  if (await copyToClipboard(content.value)) {
-    copied.value = true
+  if (content.value && (await copy(content.value, 'cfg'))) {
     toast.success(t('btnCopied'))
-    setTimeout(() => (copied.value = false), 1800)
   }
 }
 
@@ -124,7 +122,7 @@ onMounted(load)
         <div class="spacer"></div>
         <button class="btn btn-secondary btn-sm" @click="copyText">
           <Copy :size="13" />
-          <span>{{ copied ? t('btnCopied') : t('btnCopy') }}</span>
+          <span>{{ copiedKey === 'cfg' ? t('btnCopied') : t('btnCopy') }}</span>
         </button>
         <button class="btn btn-sm" @click="downloadTextFile(filename, content)">
           <Download :size="13" />

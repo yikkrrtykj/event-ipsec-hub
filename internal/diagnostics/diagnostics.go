@@ -4,7 +4,6 @@ import (
 	"os"
 	"os/exec"
 	"runtime"
-	"strings"
 
 	"github.com/yikkrrtykj/event-ipsec-hub/internal/host"
 	"github.com/yikkrrtykj/event-ipsec-hub/internal/installer"
@@ -29,12 +28,7 @@ func CheckHost() map[string]any {
 		if err != nil {
 			checks = append(checks, checkItem("host", "SKIP", "Could not read Linux distribution metadata."))
 		} else {
-			fields := make(map[string]string)
-			for _, line := range strings.Split(string(raw), "\n") {
-				if k, v, ok := strings.Cut(strings.TrimSpace(line), "="); ok {
-					fields[k] = strings.Trim(v, `"'`)
-				}
-			}
+			fields := host.ParseOSRelease(string(raw))
 			if fields["ID"] != "ubuntu" || fields["VERSION_ID"] != "24.04" {
 				checks = append(checks, checkItem("host", "FAIL", "The deployment target is Ubuntu 24.04."))
 			} else {
@@ -65,7 +59,7 @@ func CheckHost() map[string]any {
 	return map[string]any{"status": status, "checks": checks}
 }
 
-func InspectOwned(h host.Runner, inst *installer.Record, stable bool) (*live.ActiveRecord, *manifest.DeploymentManifest, *sa.Snapshot, int, error) {
+func InspectOwned(h host.Runner, inst *installer.Record) (*live.ActiveRecord, *manifest.DeploymentManifest, *sa.Snapshot, int, error) {
 	pending, err := transaction.ReadJournalRecord()
 	if err != nil {
 		return nil, nil, nil, 0, err
@@ -82,17 +76,6 @@ func InspectOwned(h host.Runner, inst *installer.Record, stable bool) (*live.Act
 	m, liveSnap, pid, err := live.OwnedResources(h, inst, active)
 	if err != nil {
 		return nil, nil, nil, 0, err
-	}
-	if stable {
-		afterAct, _ := transaction.ReadActiveRecord()
-		afterJrn, _ := transaction.ReadJournalRecord()
-		a1, _ := manifest.CanonicalJSON(active)
-		a2, _ := manifest.CanonicalJSON(afterAct)
-		j1, _ := manifest.CanonicalJSON(pending)
-		j2, _ := manifest.CanonicalJSON(afterJrn)
-		if string(a1) != string(a2) || string(j1) != string(j2) {
-			return nil, nil, nil, 0, secureio.StopWithReason("SA_TRANSITION", "The active deployment changed during observation.")
-		}
 	}
 	return active, m, liveSnap, pid, nil
 }
@@ -130,14 +113,6 @@ func StatusReport(h host.Runner) map[string]any {
 		return res
 	}
 
-	rawInst, err := secureio.ReadRecord(transaction.InstalledPath)
-	if err != nil {
-		return failStop("deployment", err)
-	}
-	if rawInst == nil {
-		res["detail"] = "No project installation was found."
-		return res
-	}
 	if _, err := h.Probe(); err != nil {
 		return failStop("host", err)
 	}
@@ -145,7 +120,11 @@ func StatusReport(h host.Runner) map[string]any {
 	if err != nil {
 		return failStop("host", err)
 	}
-	_, m, liveSnap, _, err := InspectOwned(h, inst, false)
+	if inst == nil {
+		res["detail"] = "No project installation was found."
+		return res
+	}
+	_, m, liveSnap, _, err := InspectOwned(h, inst)
 	if err != nil {
 		return failStop("daemon_and_kernel", err)
 	}

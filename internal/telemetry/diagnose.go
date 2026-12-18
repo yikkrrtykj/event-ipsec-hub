@@ -1,7 +1,9 @@
 package telemetry
 
 import (
+	"cmp"
 	"fmt"
+	"slices"
 	"strings"
 
 	"github.com/yikkrrtykj/event-ipsec-hub/internal/storage"
@@ -293,19 +295,42 @@ func SummarizeWindow(samples []storage.MetricSample, events []storage.TimelineEv
 			LayerFault: "UNKNOWN",
 		}
 	}
-	rank := map[string]int{
-		"critical": 4,
-		"warning":  3,
-		"unknown":  2,
-		"ok":       1,
+	rank := map[string]int{"critical": 4, "warning": 3, "unknown": 2, "ok": 1}
+
+	var l2Events []storage.TimelineEvent
+	for _, ev := range events {
+		if ev.Layer == "L2_IPSEC" && isSAFaultCategory(ev.Category) {
+			l2Events = append(l2Events, ev)
+		}
 	}
-	best := Diagnose(samples[len(samples)-1], events)
-	bestLoss := maxSampleLoss(samples[len(samples)-1])
-	bestRTT := maxSampleRTT(samples[len(samples)-1])
+	slices.SortFunc(l2Events, func(a, b storage.TimelineEvent) int { return cmp.Compare(a.TsMs, b.TsMs) })
+
+	// Two-pointer window when samples are monotonic; binary-search fallback if mixed-site unsorted.
+	lo, hi := 0, 0
+	var prevTs int64 = -1
+	var best DiagnosisResult
+	var hasBest bool
+	var bestLoss, bestRTT, peakL1RTT, peakL4RTT, peakJitter, peakLoss float64
 	degradedCount := 0
-	var peakL1RTT, peakL4RTT, peakJitter, peakLoss float64
+
 	for _, s := range samples {
-		d := Diagnose(s, events)
+		minTs, maxTs := s.TsMs-60_000, s.TsMs+15_000
+		if s.TsMs < prevTs {
+			lo, _ = slices.BinarySearchFunc(l2Events, minTs, func(e storage.TimelineEvent, t int64) int { return cmp.Compare(e.TsMs, t) })
+			hi = lo
+		}
+		prevTs = s.TsMs
+		for lo < len(l2Events) && l2Events[lo].TsMs < minTs {
+			lo++
+		}
+		if hi < lo {
+			hi = lo
+		}
+		for hi < len(l2Events) && l2Events[hi].TsMs <= maxTs {
+			hi++
+		}
+
+		d := Diagnose(s, l2Events[lo:hi])
 		sLoss := maxSampleLoss(s)
 		sRTT := maxSampleRTT(s)
 		if d.Severity == "critical" || d.Severity == "warning" {
@@ -323,11 +348,9 @@ func SummarizeWindow(samples []storage.MetricSample, events []storage.TimelineEv
 		if sLoss > peakLoss {
 			peakLoss = sLoss
 		}
-		if rank[d.Severity] > rank[best.Severity] ||
-			(rank[d.Severity] == rank[best.Severity] && (sLoss > bestLoss || (sLoss == bestLoss && sRTT > bestRTT))) {
-			best = d
-			bestLoss = sLoss
-			bestRTT = sRTT
+		r, br := rank[d.Severity], rank[best.Severity]
+		if !hasBest || r > br || (r == br && (sLoss > bestLoss || (sLoss == bestLoss && sRTT >= bestRTT))) {
+			best, hasBest, bestLoss, bestRTT = d, true, sLoss, sRTT
 		}
 	}
 	if len(samples) > 1 && degradedCount > 0 {

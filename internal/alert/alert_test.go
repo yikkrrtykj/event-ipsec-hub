@@ -32,7 +32,7 @@ func TestFeishuValidationSigningAndRetryDelivery(t *testing.T) {
 		}
 		var body map[string]any
 		_ = json.NewDecoder(r.Body).Decode(&body)
-		if body["sign"] == "" || body["msg_type"] != "text" {
+		if body["sign"] == "" || body["msg_type"] != "interactive" {
 			w.WriteHeader(http.StatusBadRequest)
 			return
 		}
@@ -41,8 +41,9 @@ func TestFeishuValidationSigningAndRetryDelivery(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	if err := DeliverFeishu(context.Background(), srv.Client(), srv.URL, []byte("secret-signing-key-123456"), "hello alert"); err != nil {
-		t.Fatalf("DeliverFeishu should succeed on retry: %v", err)
+	retryCard := BuildTestFeishuCard("admin", "hub-01", "retry", time.Unix(1_700_000_000, 0))
+	if err := DeliverFeishuCard(context.Background(), srv.Client(), srv.URL, []byte("secret-signing-key-123456"), retryCard); err != nil {
+		t.Fatalf("DeliverFeishuCard should succeed on retry: %v", err)
 	}
 	if calls.Load() != 2 {
 		t.Fatalf("expected 2 attempts (1 retry), got %d", calls.Load())

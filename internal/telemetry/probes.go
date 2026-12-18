@@ -4,11 +4,13 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"net/netip"
 	"os"
 	"os/exec"
 	"regexp"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -25,6 +27,76 @@ var (
 	pingRttRE  = regexp.MustCompile(`=\s*([\d.]+)/([\d.]+)/([\d.]+)(?:/([\d.]+))?\s*ms`)
 )
 
+// PingStats holds parsed Linux iputils ping RTT statistics (ms) and loss ratio (0.0..1.0).
+type PingStats struct {
+	OK     bool
+	MinMs  float64
+	AvgMs  float64
+	MaxMs  float64
+	MdevMs float64
+	Loss   float64
+}
+
+// ParsePingStats extracts RTT min/avg/max/mdev and packet loss ratio from Linux iputils ping output.
+func ParsePingStats(output string) PingStats {
+	lm := pingLossRE.FindStringSubmatch(output)
+	if lm == nil {
+		return PingStats{Loss: 1.0}
+	}
+	pct, err := strconv.ParseFloat(lm[1], 64)
+	if err != nil {
+		return PingStats{Loss: 1.0}
+	}
+	st := PingStats{OK: true, Loss: pct / 100.0}
+	if rm := pingRttRE.FindStringSubmatch(output); rm != nil {
+		st.MinMs, _ = strconv.ParseFloat(rm[1], 64)
+		st.AvgMs, _ = strconv.ParseFloat(rm[2], 64)
+		st.MaxMs, _ = strconv.ParseFloat(rm[3], 64)
+		if len(rm) > 4 && rm[4] != "" {
+			st.MdevMs, _ = strconv.ParseFloat(rm[4], 64)
+		}
+	}
+	return st
+}
+
+// ParsePingOutput extracts loss ratio (0.0..1.0) and average RTT (ms) from Linux iputils ping output.
+func ParsePingOutput(output string) (rttMs float64, loss float64, ok bool) {
+	st := ParsePingStats(output)
+	return st.AvgMs, st.Loss, st.OK
+}
+
+// RunPing executes bounded iputils ping against target IPv4 (optionally bound to sourceIP).
+func RunPing(ctx context.Context, target, sourceIP string, count int, quiet bool) (stats PingStats, rawOut, addrStr, mode string) {
+	addr, err := netip.ParseAddr(target)
+	if err != nil || !addr.Is4() {
+		return PingStats{Loss: 1.0}, "", "", "disabled"
+	}
+	addrStr = addr.String()
+	if count < 1 || count > 5 {
+		count = 3
+	}
+	if runtime.GOOS != "linux" {
+		return PingStats{Loss: 1.0}, "", addrStr, "disabled"
+	}
+	args := []string{"-n"}
+	if quiet {
+		args = append(args, "-q")
+	}
+	args = append(args, "-c", strconv.Itoa(count), "-W", "1", "-i", "0.2")
+	if sourceIP != "" {
+		if src, err := netip.ParseAddr(sourceIP); err == nil && src.Is4() {
+			args = append(args, "-I", src.String())
+		}
+	}
+	args = append(args, addrStr)
+
+	cctx, cancel := context.WithTimeout(ctx, time.Duration(count+2)*time.Second)
+	defer cancel()
+	out, _ := exec.CommandContext(cctx, "ping", args...).CombinedOutput()
+	rawOut = string(out)
+	return ParsePingStats(rawOut), rawOut, addrStr, "icmp"
+}
+
 // OuterProbeResult captures Layer 1 (WAN/ISP underlay) latency and loss.
 type OuterProbeResult struct {
 	Mode   string  `json:"mode"` // icmp | dpd_fallback | disabled
@@ -34,66 +106,20 @@ type OuterProbeResult struct {
 	Target string  `json:"target,omitempty"`
 }
 
-// ParsePingOutput extracts loss ratio (0.0..1.0) and average RTT (ms) from Linux iputils ping output.
-func ParsePingOutput(output string) (rttMs float64, loss float64, ok bool) {
-	lm := pingLossRE.FindStringSubmatch(output)
-	if lm == nil {
-		return 0, 1.0, false
-	}
-	pct, err := strconv.ParseFloat(lm[1], 64)
-	if err != nil {
-		return 0, 1.0, false
-	}
-	loss = pct / 100.0
-	if rm := pingRttRE.FindStringSubmatch(output); rm != nil {
-		avg, _ := strconv.ParseFloat(rm[2], 64)
-		rttMs = avg
-	}
-	return rttMs, loss, true
-}
-
 // ProbeOuter runs a bounded Layer 1 ICMP probe bound to sourceIP/interface.
 // If disabled is true (e.g. remote firewall blocks WAN ICMP), returns dpd_fallback/UNKNOWN safely.
 func ProbeOuter(ctx context.Context, target, sourceIP string, count int, disabled bool) OuterProbeResult {
 	if disabled || target == "" {
 		return OuterProbeResult{Mode: "dpd_fallback", State: StateUnknown, Target: target}
 	}
-	addr, err := netip.ParseAddr(target)
-	if err != nil || !addr.Is4() {
-		return OuterProbeResult{Mode: "disabled", State: StateUnknown}
+	st, _, addrStr, mode := RunPing(ctx, target, sourceIP, count, true)
+	if mode == "disabled" {
+		return OuterProbeResult{Mode: "disabled", State: StateUnknown, Target: addrStr}
 	}
-	if count < 1 || count > 5 {
-		count = 3
+	if !st.OK || st.Loss >= 1.0 {
+		return OuterProbeResult{Mode: "icmp", State: StateDown, Loss: 1.0, Target: addrStr}
 	}
-	if runtime.GOOS != "linux" {
-		return OuterProbeResult{Mode: "disabled", State: StateUnknown, Target: addr.String()}
-	}
-	args := []string{"-n", "-q", "-c", strconv.Itoa(count), "-W", "1", "-i", "0.2"}
-	if sourceIP != "" {
-		if src, err := netip.ParseAddr(sourceIP); err == nil && src.Is4() {
-			args = append(args, "-I", src.String())
-		}
-	}
-	args = append(args, addr.String())
-
-	cctx, cancel := context.WithTimeout(ctx, time.Duration(count+2)*time.Second)
-	defer cancel()
-	out, _ := exec.CommandContext(cctx, "ping", args...).CombinedOutput()
-	rttMs, loss, ok := ParsePingOutput(string(out))
-	if !ok {
-		return OuterProbeResult{Mode: "icmp", State: StateDown, Loss: 1.0, Target: addr.String()}
-	}
-	st := StateUp
-	if loss >= 1.0 {
-		st = StateDown
-	}
-	return OuterProbeResult{
-		Mode:   "icmp",
-		State:  st,
-		RTTMs:  rttMs,
-		Loss:   loss,
-		Target: addr.String(),
-	}
+	return OuterProbeResult{Mode: "icmp", State: StateUp, RTTMs: st.AvgMs, Loss: st.Loss, Target: addrStr}
 }
 
 // InnerProbeResult captures Layer 4 (end-to-end encrypted LAN) probe metrics.
@@ -111,12 +137,18 @@ func ProbeInner(ctx context.Context, protocol, target string, port int, localSou
 	}
 	switch strings.ToLower(strings.TrimSpace(protocol)) {
 	case "icmp":
-		res := ProbeOuter(ctx, target, localSource, 3, false)
+		st, _, _, mode := RunPing(ctx, target, localSource, 3, true)
+		if mode == "disabled" {
+			return InnerProbeResult{State: StateUnknown}
+		}
+		if !st.OK || st.Loss >= 1.0 {
+			return InnerProbeResult{State: StateDown, Loss: 1.0}
+		}
 		return InnerProbeResult{
-			State: res.State,
-			RTTMs: res.RTTMs,
-			P95Ms: res.RTTMs,
-			Loss:  res.Loss,
+			State: StateUp,
+			RTTMs: st.AvgMs,
+			P95Ms: max(st.MaxMs, st.AvgMs),
+			Loss:  st.Loss,
 		}
 	case "udp_echo":
 		if keyFile == "" {
@@ -126,7 +158,7 @@ func ProbeInner(ctx context.Context, protocol, target string, port int, localSou
 		if err != nil || len(key) != 32 || port < 1024 || port >= 65535 || localSource == "" {
 			return InnerProbeResult{State: StateUnknown}
 		}
-		localAddr, err := ValidateLANEndpoint(localSource, 0+41501)
+		localAddr, err := ValidateLANEndpoint(localSource, 41501)
 		if err != nil {
 			return InnerProbeResult{State: StateUnknown}
 		}
@@ -134,7 +166,7 @@ func ProbeInner(ctx context.Context, protocol, target string, port int, localSou
 		if err != nil {
 			return InnerProbeResult{State: StateUnknown}
 		}
-		receipts, err := ProbeUDP(key, localAddr, peerAddr, 3, 500*time.Millisecond)
+		receipts, err := ProbeUDP(ctx, key, localAddr, peerAddr, 3, 500*time.Millisecond)
 		if err != nil || len(receipts) == 0 {
 			return InnerProbeResult{State: StateDown, Loss: 1.0}
 		}
@@ -237,7 +269,8 @@ func SumNFTDropCounters(ownedNFT []map[string]any) uint64 {
 
 // WatchVICIEvents subscribes to real-time strongSwan VICI events (ike-updown, child-updown,
 // ike-rekey, child-rekey) and invokes onEvent with millisecond UTC TimelineEvent entries.
-func WatchVICIEvents(ctx context.Context, pid int, connToSite map[string]string, onEvent func(storage.TimelineEvent)) error {
+// siteLookup is evaluated on every event so profile reloads take effect without restarting the stream.
+func WatchVICIEvents(ctx context.Context, pid int, siteLookup func(connName string) string, onEvent func(storage.TimelineEvent)) error {
 	sess, err := sa.OpenSession(pid, host.VICIPath)
 	if err != nil {
 		return err
@@ -261,7 +294,7 @@ func WatchVICIEvents(ctx context.Context, pid int, connToSite map[string]string,
 				return nil
 			}
 			m := sa.MessageToMap(ev.Message)
-			te := ConvertVICIEvent(ev.Name, m, connToSite, time.Now().UnixMilli())
+			te := convertVICIEventWithLookup(ev.Name, m, siteLookup, time.Now().UnixMilli())
 			if onEvent != nil {
 				onEvent(te)
 			}
@@ -271,18 +304,27 @@ func WatchVICIEvents(ctx context.Context, pid int, connToSite map[string]string,
 
 // ConvertVICIEvent normalizes a raw VICI event payload into a TimelineEvent for synced charts & alerts.
 func ConvertVICIEvent(eventName string, payload map[string]any, connToSite map[string]string, tsMs int64) storage.TimelineEvent {
+	return convertVICIEventWithLookup(eventName, payload, func(name string) string { return connToSite[name] }, tsMs)
+}
+
+func convertVICIEventWithLookup(eventName string, payload map[string]any, siteLookup func(string) string, tsMs int64) storage.TimelineEvent {
 	up := fmt.Sprint(payload["up"]) == "yes"
 	siteID := ""
 	connName := ""
-	for k := range payload {
+	for _, k := range slices.Sorted(maps.Keys(payload)) {
 		if k == "up" {
 			continue
 		}
-		connName = k
-		if mapped, ok := connToSite[k]; ok {
-			siteID = mapped
+		if connName == "" {
+			connName = k
 		}
-		break
+		if siteLookup != nil {
+			if mapped := siteLookup(k); mapped != "" {
+				connName = k
+				siteID = mapped
+				break
+			}
+		}
 	}
 	category := strings.ToUpper(strings.ReplaceAll(eventName, "-", "_"))
 	severity := "info"

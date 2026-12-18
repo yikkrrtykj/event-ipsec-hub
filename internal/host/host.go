@@ -4,11 +4,13 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/netip"
 	"os"
 	"os/exec"
 	"regexp"
+	"runtime"
 	"sort"
 	"strconv"
 	"strings"
@@ -59,17 +61,14 @@ type Runner interface {
 	SetStepHook(fn StepHook)
 	Probe() (map[string]string, error)
 	Command(label string, args []string, stdin []byte, allowed []int, timeout time.Duration, mutate bool) (string, error)
-	JSON(label string, args ...string) (any, error)
 	IP(args ...string) ([]map[string]any, error)
 	Service(unit, prop string) (string, error)
+	ServiceProps(unit string, props ...string) (map[string]string, error)
 	VICI(action string, options ...string) (string, error)
 	VICIConnections() (map[string][]string, error)
-	VICINames() (map[string]struct{}, error)
 	PackageState() (map[string]PackageInfo, error)
 	APTPlan() (map[string]string, error)
-	IKEPorts() (string, error)
 	VICIListeners() ([]string, error)
-	AssertNoStarter() error
 	AssertNoOtherIKE() error
 	AssertIdleIKE() error
 	AssertExclusiveIKE(permitted map[string]struct{}) error
@@ -81,7 +80,6 @@ type Runner interface {
 	CheckFirewall(objects []map[string]any) error
 	Baseline(rules, routes, links, foreignNFT []map[string]any, ownedRoutes map[RouteKey]struct{}, ownedLinks map[string]struct{}, ownedRules map[RuleKey]struct{}) (map[string]string, error)
 	RouteLookups(targets [][2]string) (map[[2]string][]map[string]any, error)
-	IPv4Setting(key string) (string, error)
 }
 
 // OSHost executes constrained host commands without a shell.
@@ -136,7 +134,7 @@ func (h *OSHost) Command(label string, args []string, stdin []byte, allowed []in
 	exitCode := 0
 	if err != nil {
 		var exitErr *exec.ExitError
-		if ok := errorAsExit(err, &exitErr); ok {
+		if errors.As(err, &exitErr) {
 			exitCode = exitErr.ExitCode()
 		} else if os.IsPermission(err) {
 			return "", secureio.StopWithReason("PERMISSION_DENIED", fmt.Sprintf("%s failed (unavailable or timed out). Command output was suppressed.", label))
@@ -167,12 +165,34 @@ func (h *OSHost) Command(label string, args []string, stdin []byte, allowed []in
 	return stdout.String(), nil
 }
 
-func errorAsExit(err error, target **exec.ExitError) bool {
-	if ee, ok := err.(*exec.ExitError); ok {
-		*target = ee
-		return true
+// ParseOSRelease parses key=value pairs from /etc/os-release content.
+func ParseOSRelease(text string) map[string]string {
+	out := make(map[string]string)
+	for _, line := range strings.Split(text, "\n") {
+		if k, v, ok := strings.Cut(strings.TrimSpace(line), "="); ok {
+			out[k] = strings.Trim(v, `"'`)
+		}
 	}
-	return false
+	return out
+}
+
+// HasExclusiveSocketPID checks that every socket line in ss output belongs solely to pidStr.
+func HasExclusiveSocketPID(lines []string, pidStr string) bool {
+	if len(lines) == 0 || pidStr == "" {
+		return false
+	}
+	for _, line := range lines {
+		ms := ssPIDRE.FindAllStringSubmatch(line, -1)
+		if len(ms) == 0 {
+			return false
+		}
+		for _, m := range ms {
+			if m[1] != pidStr {
+				return false
+			}
+		}
+	}
+	return true
 }
 
 func (h *OSHost) JSON(label string, args ...string) (any, error) {
@@ -216,6 +236,34 @@ func (h *OSHost) Service(unit, prop string) (string, error) {
 		return "", err
 	}
 	return strings.TrimSpace(out), nil
+}
+
+func (h *OSHost) ServiceProps(unit string, props ...string) (map[string]string, error) {
+	if len(props) == 0 {
+		return map[string]string{}, nil
+	}
+	args := make([]string, 0, 3+2*len(props))
+	args = append(args, "systemctl", "show", unit)
+	for _, p := range props {
+		args = append(args, "-p", p)
+	}
+	out, err := h.Command("systemd query", args, nil, nil, 30*time.Second, false)
+	if err != nil {
+		return nil, err
+	}
+	res := make(map[string]string, len(props))
+	for _, line := range strings.Split(out, "\n") {
+		line = strings.TrimRight(line, "\r")
+		if k, v, ok := strings.Cut(line, "="); ok {
+			v = strings.TrimSpace(v)
+			if prev, exists := res[k]; exists && prev != "" && v != "" {
+				res[k] = prev + "\n" + v
+			} else if !exists || v != "" {
+				res[k] = v
+			}
+		}
+	}
+	return res, nil
 }
 
 func (h *OSHost) VICI(action string, options ...string) (string, error) {
@@ -419,35 +467,20 @@ func (h *OSHost) AssertDaemon(permitted map[string]struct{}) (int, error) {
 	if err := h.AssertNoStarter(); err != nil {
 		return 0, err
 	}
-	frag, err := h.Service(Unit, "FragmentPath")
+	sp, err := h.ServiceProps(Unit, "FragmentPath", "DropInPaths", "ExecStart", "ActiveState", "MainPID")
 	if err != nil {
 		return 0, err
 	}
-	dropin, err := h.Service(Unit, "DropInPaths")
-	if err != nil {
-		return 0, err
-	}
-	execStart, err := h.Service(Unit, "ExecStart")
-	if err != nil {
-		return 0, err
-	}
-	activeState, err := h.Service(Unit, "ActiveState")
-	if err != nil {
-		return 0, err
-	}
-	pidStr, err := h.Service(Unit, "MainPID")
-	if err != nil {
-		return 0, err
-	}
-	if !VendorUnits[frag] {
+	if !VendorUnits[sp["FragmentPath"]] {
 		return 0, secureio.Stop("The strongSwan unit is not the expected Ubuntu unit.")
 	}
-	if dropin != DropIn {
+	if sp["DropInPaths"] != DropIn {
 		return 0, secureio.Stop("The strongSwan unit has unexpected overrides.")
 	}
-	if !strings.Contains(execStart, "charon-systemd") {
+	if !strings.Contains(sp["ExecStart"], "charon-systemd") {
 		return 0, secureio.Stop("The active unit does not use charon-systemd.")
 	}
+	pidStr := sp["MainPID"]
 	pid, err := strconv.Atoi(pidStr)
 	portsRaw, perr := h.IKEPorts()
 	if perr != nil {
@@ -457,7 +490,7 @@ func (h *OSHost) AssertDaemon(permitted map[string]struct{}) (int, error) {
 	if portsRaw != "" {
 		ports = strings.Split(portsRaw, "\n")
 	}
-	if activeState != "active" || err != nil || pid <= 0 || len(ports) == 0 {
+	if sp["ActiveState"] != "active" || err != nil || pid <= 0 || len(ports) == 0 {
 		return 0, secureio.Stop("The owned charon-systemd service and IKE sockets are not active.")
 	}
 	if err := h.AssertPrivateDaemon(pid); err != nil {
@@ -467,19 +500,8 @@ func (h *OSHost) AssertDaemon(permitted map[string]struct{}) (int, error) {
 	if err != nil {
 		return 0, err
 	}
-	if len(vici) == 0 {
+	if len(vici) == 0 || !HasExclusiveSocketPID(append(ports, vici...), pidStr) {
 		return 0, secureio.ObservationStop("The daemon does not exclusively own the IKE and VICI sockets.", "VICI", "UNOWNED_DAEMON")
-	}
-	for _, line := range append(ports, vici...) {
-		matches := ssPIDRE.FindAllStringSubmatch(line, -1)
-		if len(matches) == 0 {
-			return 0, secureio.ObservationStop("The daemon does not exclusively own the IKE and VICI sockets.", "VICI", "UNOWNED_DAEMON")
-		}
-		for _, m := range matches {
-			if m[1] != pidStr {
-				return 0, secureio.ObservationStop("The daemon does not exclusively own the IKE and VICI sockets.", "VICI", "UNOWNED_DAEMON")
-			}
-		}
 	}
 	ver, err := h.VICI("--version", "--daemon")
 	if err != nil {
@@ -816,6 +838,49 @@ func matchHasIPField(expr map[string]any, field string) bool {
 	return payload["protocol"] == "ip" && payload["field"] == field
 }
 
+func strictIntFromAny(v any) (int, bool) {
+	switch tv := v.(type) {
+	case int:
+		return tv, true
+	case int64:
+		return int(tv), true
+	case float64:
+		return int(tv), true
+	case json.Number:
+		i, err := tv.Int64()
+		return int(i), err == nil
+	default:
+		return 0, false
+	}
+}
+
+func nftRHSMatches(rhs any, matchStr func(string) bool, matchRange func(lo, hi int) bool) bool {
+	switch tv := rhs.(type) {
+	case string:
+		return matchStr(tv)
+	case []any:
+		for _, item := range tv {
+			if nftRHSMatches(item, matchStr, matchRange) {
+				return true
+			}
+		}
+	case map[string]any:
+		if setItems, ok := tv["set"]; ok {
+			return nftRHSMatches(setItems, matchStr, matchRange)
+		}
+		if rng, ok := tv["range"].([]any); ok && len(rng) == 2 {
+			lo, ok1 := strictIntFromAny(rng[0])
+			hi, ok2 := strictIntFromAny(rng[1])
+			return ok1 && ok2 && matchRange(lo, hi)
+		}
+	default:
+		if n, ok := strictIntFromAny(tv); ok {
+			return matchRange(n, n)
+		}
+	}
+	return false
+}
+
 func matchTouchesIPsecPorts(expr map[string]any) bool {
 	m, ok := expr["match"].(map[string]any)
 	if !ok {
@@ -829,17 +894,16 @@ func matchTouchesIPsecPorts(expr map[string]any) bool {
 	proto, _ := payload["protocol"].(string)
 	field, _ := payload["field"].(string)
 	if proto == "ip" && field == "protocol" {
-		if s, ok := m["right"].(string); ok && (s == "esp" || s == "ah") {
-			return true
-		}
-		if n, ok := m["right"].(float64); ok && (int(n) == 50 || int(n) == 51) {
-			return true
-		}
+		return nftRHSMatches(m["right"],
+			func(s string) bool { return s == "esp" || s == "ah" },
+			func(lo, hi int) bool { return (lo <= 50 && 50 <= hi) || (lo <= 51 && 51 <= hi) },
+		)
 	}
 	if proto == "udp" && field == "dport" {
-		if n, ok := m["right"].(float64); ok && (int(n) == 500 || int(n) == 4500) {
-			return true
-		}
+		return nftRHSMatches(m["right"],
+			func(s string) bool { return s == "isakmp" || s == "ipsec-nat-t" || s == "500" || s == "4500" },
+			func(lo, hi int) bool { return (lo <= 500 && 500 <= hi) || (lo <= 4500 && 4500 <= hi) },
+		)
 	}
 	return false
 }
@@ -988,6 +1052,11 @@ func (h *OSHost) CheckFirewall(objects []map[string]any) error {
 }
 
 func (h *OSHost) IPv4Setting(key string) (string, error) {
+	if runtime.GOOS == "linux" {
+		if raw, err := os.ReadFile("/proc/sys/net/ipv4/" + strings.ReplaceAll(key, ".", "/")); err == nil {
+			return strings.TrimSpace(string(raw)), nil
+		}
+	}
 	out, err := h.Command("sysctl snapshot", []string{"sysctl", "-n", "net.ipv4." + key}, nil, nil, 30*time.Second, false)
 	if err != nil {
 		return "", err
@@ -1054,17 +1123,12 @@ func (h *OSHost) CheckPaths(
 		if _, isOwned := ownedRoutes[rk]; isOwned {
 			continue
 		}
-		dst, _ := row["dst"].(string)
-		if dst == "default" {
+		if rk.Destination == "default" {
 			defaults = append(defaults, row)
 			continue
 		}
-		if dst != "" {
-			prefStr := dst
-			if !strings.Contains(prefStr, "/") {
-				prefStr += "/32"
-			}
-			if p, err := netip.ParsePrefix(prefStr); err == nil {
+		if rk.Destination != "" {
+			if p, err := netip.ParsePrefix(rk.Destination); err == nil {
 				for _, n := range networks {
 					if p.Overlaps(n) {
 						return secureio.Stop("An existing route overlaps an authorized remote LAN.")
@@ -1115,6 +1179,13 @@ func (h *OSHost) CheckPaths(
 
 	pendingPolicy := make(map[string]bool)
 	var lookupTargets [][2]string
+	seenTargets := make(map[[2]string]bool, len(m.Links))
+	addTarget := func(t [2]string) {
+		if !seenTargets[t] {
+			seenTargets[t] = true
+			lookupTargets = append(lookupTargets, t)
+		}
+	}
 	for _, l := range m.Links {
 		if l.RouteTable != nil {
 			rk := RuleKey{Priority: l.PolicyPriority, Source: l.Source + "/32", Table: strconv.Itoa(*l.RouteTable)}
@@ -1123,9 +1194,9 @@ func (h *OSHost) CheckPaths(
 			}
 		}
 		if pendingPolicy[l.Name()] && l.Gateway != nil {
-			lookupTargets = append(lookupTargets, [2]string{*l.Gateway, ""})
+			addTarget([2]string{*l.Gateway, ""})
 		} else {
-			lookupTargets = append(lookupTargets, [2]string{l.Peer, l.Source})
+			addTarget([2]string{l.Peer, l.Source})
 		}
 	}
 	lookups, err := h.RouteLookups(lookupTargets)
@@ -1133,10 +1204,15 @@ func (h *OSHost) CheckPaths(
 		return err
 	}
 
+	wanAddrs := make(map[string][]map[string]any, len(m.Links))
 	for _, l := range m.Links {
-		addrs, err := h.IP("-4", "addr", "show", "dev", l.WAN)
-		if err != nil {
-			return err
+		addrs, ok := wanAddrs[l.WAN]
+		if !ok {
+			addrs, err = h.IP("-4", "addr", "show", "dev", l.WAN)
+			if err != nil {
+				return err
+			}
+			wanAddrs[l.WAN] = addrs
 		}
 		foundSrc := false
 		for _, row := range addrs {
@@ -1283,14 +1359,12 @@ func (h *OSHost) Baseline(
 	if err != nil {
 		return nil, err
 	}
-	sshSockState, err := h.Service("ssh.socket", "ActiveState")
+	sshSockProps, err := h.ServiceProps("ssh.socket", "ActiveState", "Listen")
 	if err != nil {
 		return nil, err
 	}
-	sshSockListen, err := h.Service("ssh.socket", "Listen")
-	if err != nil {
-		return nil, err
-	}
+	sshSockState := sshSockProps["ActiveState"]
+	sshSockListen := sshSockProps["Listen"]
 	ssOut, err := h.Command("SSH listener snapshot", []string{"ss", "-H", "-ltnp"}, nil, nil, 30*time.Second, false)
 	if err != nil {
 		return nil, err

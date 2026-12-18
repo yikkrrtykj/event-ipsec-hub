@@ -27,11 +27,9 @@ func TrustedBinary() (string, error) {
 		return "", secureio.Stop("The installed binary path cannot safely be used by systemd.")
 	}
 	for _, dir := range []string{filepath.Dir(exe), filepath.Dir(resolved)} {
-		fd, err := secureio.TrustedDir(dir, nil)
-		if err != nil {
+		if err := secureio.VerifyTrustedDir(dir, nil); err != nil {
 			return "", err
 		}
-		_ = unix.Close(fd)
 	}
 	var st unix.Stat_t
 	if err := unix.Lstat(resolved, &st); err != nil ||

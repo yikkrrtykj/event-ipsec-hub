@@ -16,7 +16,7 @@ import (
 	"net/netip"
 	"os"
 	"path"
-	"sort"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -55,15 +55,25 @@ type Config struct {
 // Server implements the non-root Web console, REST/SSE API, auth/allowlist middleware,
 // and delegates privileged Hub operations to root `agent` over Unix Socket RPC.
 type Server struct {
-	cfg            Config
-	store          *storage.Store
-	agent          rpc.Client
-	guard          *BruteForceGuard
-	mu             sync.RWMutex
-	failoverMu     sync.Mutex
-	autoMu         sync.RWMutex
-	lastAutoStatus map[string]any
-	sessions       map[string]sessionEntry
+	cfg              Config
+	store            *storage.Store
+	agent            rpc.Client
+	guard            *BruteForceGuard
+	mu               sync.RWMutex
+	secMu            sync.RWMutex
+	secLoaded        bool
+	secAllowlist     []string
+	secExpiresAt     int64
+	secRetention     int
+	cachedCertFP     string
+	profCacheMu      sync.RWMutex
+	profCacheYAML    string
+	profCacheVal     *profile.Profile
+	failoverMu       sync.Mutex
+	autoMu           sync.RWMutex
+	lastAutoStatus   map[string]any
+	lastAutoSampleTs int64
+	sessions         map[string]sessionEntry
 }
 
 func NewServer(cfg Config, store *storage.Store, agentClient rpc.Client) *Server {
@@ -226,6 +236,15 @@ func (s *Server) Serve(ctx context.Context) error {
 }
 
 func (s *Server) getSecuritySettings() (allowlist []string, expiresAt int64, retentionDays int) {
+	s.secMu.RLock()
+	if s.secLoaded {
+		al := slices.Clone(s.secAllowlist)
+		exp, ret := s.secExpiresAt, s.secRetention
+		s.secMu.RUnlock()
+		return al, exp, ret
+	}
+	s.secMu.RUnlock()
+
 	retentionDays = 14
 	if raw, ok, _ := s.store.GetKV("web_allowlist"); ok && raw != "" {
 		_ = json.Unmarshal([]byte(raw), &allowlist)
@@ -238,6 +257,12 @@ func (s *Server) getSecuritySettings() (allowlist []string, expiresAt int64, ret
 			retentionDays = d
 		}
 	}
+	s.secMu.Lock()
+	s.secAllowlist = slices.Clone(allowlist)
+	s.secExpiresAt = expiresAt
+	s.secRetention = retentionDays
+	s.secLoaded = true
+	s.secMu.Unlock()
 	return allowlist, expiresAt, retentionDays
 }
 
@@ -253,11 +278,11 @@ func (s *Server) securityMiddleware(next http.Handler) http.Handler {
 		}
 		allowlist, expiresAt, _ := s.getSecuritySettings()
 		if !IsIPAllowed(r.RemoteAddr, allowlist) {
-			writeJSONResp(w, http.StatusForbidden, map[string]any{"error": "Client IP is not in the management allowlist."})
+			writeErr(w, http.StatusForbidden, "Client IP is not in the management allowlist.")
 			return
 		}
-		if expiresAt > 0 && time.Now().UnixMilli() > expiresAt && !strings.HasPrefix(r.RemoteAddr, "127.0.0.1:") {
-			writeJSONResp(w, http.StatusForbidden, map[string]any{"error": "Tournament Web management window has expired."})
+		if expiresAt > 0 && time.Now().UnixMilli() > expiresAt && !isLoopbackAddr(r.RemoteAddr) {
+			writeErr(w, http.StatusForbidden, "Tournament Web management window has expired.")
 			return
 		}
 		next.ServeHTTP(w, r)
@@ -313,20 +338,19 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 		Password string `json:"password"`
 		TOTPCode string `json:"totp_code"`
 	}
-	if err := decodeJSONBody(r, &req); err != nil {
-		writeJSONResp(w, http.StatusBadRequest, map[string]any{"error": "Invalid JSON body."})
+	if !decodeReq(w, r, &req) {
 		return
 	}
 	u, err := s.store.GetUser(req.Username)
 	if err != nil || u == nil || !VerifyPassword(u.PasswordHash, req.Password) {
 		banned := s.guard.RecordFailure(clientIP, now)
 		_ = s.store.RecordAudit(req.Username, clientIP, "login", "web", "FAIL", map[string]any{"banned": banned})
-		writeJSONResp(w, http.StatusUnauthorized, map[string]any{"error": "Invalid username or password."})
+		writeErr(w, http.StatusUnauthorized, "Invalid username or password.")
 		return
 	}
 	if u.TOTPEnabled && !VerifyTOTP(u.TOTPSecret, req.TOTPCode, now) {
 		s.guard.RecordFailure(clientIP, now)
-		writeJSONResp(w, http.StatusUnauthorized, map[string]any{"error": "Invalid or missing TOTP 2FA code."})
+		writeErr(w, http.StatusUnauthorized, "Invalid or missing TOTP 2FA code.")
 		return
 	}
 
@@ -394,24 +418,23 @@ func (s *Server) handleChangePassword(w http.ResponseWriter, r *http.Request, se
 		CurrentPassword string `json:"current_password"`
 		NewPassword     string `json:"new_password"`
 	}
-	if err := decodeJSONBody(r, &req); err != nil {
-		writeJSONResp(w, http.StatusBadRequest, map[string]any{"error": "Invalid JSON."})
+	if !decodeReq(w, r, &req) {
 		return
 	}
 	u, err := s.store.GetUser(sess.Username)
 	if err != nil || u == nil || !VerifyPassword(u.PasswordHash, req.CurrentPassword) {
-		writeJSONResp(w, http.StatusUnauthorized, map[string]any{"error": "Current password incorrect."})
+		writeErr(w, http.StatusUnauthorized, "Current password incorrect.")
 		return
 	}
 	hash, err := HashPassword(req.NewPassword)
 	if err != nil {
-		writeJSONResp(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+		writeErr(w, http.StatusBadRequest, err.Error())
 		return
 	}
 	u.PasswordHash = hash
 	u.MustChangePassword = false
 	if err := s.store.UpsertUser(*u); err != nil {
-		writeJSONResp(w, http.StatusInternalServerError, map[string]any{"error": "Could not update password."})
+		writeErr(w, http.StatusInternalServerError, "Could not update password.")
 		return
 	}
 	_ = s.store.RecordAudit(sess.Username, extractClientIP(r.RemoteAddr), "change_password", u.Username, "PASS", nil)
@@ -436,17 +459,16 @@ func (s *Server) handleTOTPEnable(w http.ResponseWriter, r *http.Request, sess s
 	var req struct {
 		Code string `json:"code"`
 	}
-	if err := decodeJSONBody(r, &req); err != nil {
-		writeJSONResp(w, http.StatusBadRequest, map[string]any{"error": "Invalid JSON."})
+	if !decodeReq(w, r, &req) {
 		return
 	}
 	u, err := s.store.GetUser(sess.Username)
 	if err != nil || u == nil || u.TOTPSecret == "" {
-		writeJSONResp(w, http.StatusBadRequest, map[string]any{"error": "Run TOTP setup first."})
+		writeErr(w, http.StatusBadRequest, "Run TOTP setup first.")
 		return
 	}
 	if !VerifyTOTP(u.TOTPSecret, req.Code, time.Now()) {
-		writeJSONResp(w, http.StatusBadRequest, map[string]any{"error": "Invalid TOTP verification code."})
+		writeErr(w, http.StatusBadRequest, "Invalid TOTP verification code.")
 		return
 	}
 	u.TOTPEnabled = true
@@ -465,10 +487,10 @@ func (s *Server) handleOverview(w http.ResponseWriter, r *http.Request, _ sessio
 		}
 	}
 	nowMs := time.Now().UnixMilli()
-	samples, _ := s.store.QueryMetricSamples("", nowMs-60*60_000, nowMs+1000, 1000)
-	events, _ := s.store.QueryTimelineEvents("", nowMs-60*60_000, nowMs+1000, 50)
+	samples, _ := s.store.LatestMetricSamplesBySite("", nowMs-60*60_000, nowMs+1000)
+	events, _ := s.store.QueryRecentTimelineEvents("", nowMs-60*60_000, nowMs+1000, 50)
 
-	latestBySite := make(map[string]storage.MetricSample)
+	latestBySite := make(map[string]storage.MetricSample, len(samples))
 	for _, sm := range samples {
 		latestBySite[sm.SiteID] = sm
 	}
@@ -476,7 +498,7 @@ func (s *Server) handleOverview(w http.ResponseWriter, r *http.Request, _ sessio
 	siteMeta := make(map[string]map[string]any)
 	var orderedActiveSites []string
 	if active != nil && strings.TrimSpace(active.YAMLContent) != "" {
-		if parsed, err := profile.ParseProfile([]byte(active.YAMLContent)); err == nil && parsed != nil {
+		if parsed, err := s.parseProfileCached(active.YAMLContent); err == nil && parsed != nil {
 			linkBySite := make(map[string]profile.SiteLink, len(parsed.SiteLinks))
 			for _, sl := range parsed.SiteLinks {
 				if _, ok := linkBySite[sl.SiteID]; !ok {
@@ -542,8 +564,8 @@ func (s *Server) handleOverview(w http.ResponseWriter, r *http.Request, _ sessio
 			"meta":      m,
 		})
 	}
-	sort.Slice(siteCards, func(i, j int) bool {
-		return siteCards[i]["sample"].(storage.MetricSample).SiteID < siteCards[j]["sample"].(storage.MetricSample).SiteID
+	slices.SortFunc(siteCards, func(a, b map[string]any) int {
+		return strings.Compare(a["sample"].(storage.MetricSample).SiteID, b["sample"].(storage.MetricSample).SiteID)
 	})
 
 	latestSamples := make([]storage.MetricSample, 0, len(siteCards))
@@ -554,13 +576,7 @@ func (s *Server) handleOverview(w http.ResponseWriter, r *http.Request, _ sessio
 	}
 
 	foState, _ := failover.LoadState(s.cfg.FailoverStateFile)
-	agentOK := false
-	if s.agent != nil {
-		var ping map[string]any
-		if err := s.agent.Call(r.Context(), rpc.MethodPing, nil, &ping); err == nil {
-			agentOK = true
-		}
-	}
+	agentOK := s.isAgentOnline(r.Context())
 	collectErr, _, _ := s.store.GetKV("collect_error")
 	collectErrTS, _, _ := s.store.GetKV("collect_error_ts_ms")
 	peerCfg, _ := s.loadPeerHubConfig()
@@ -598,28 +614,22 @@ func (s *Server) handleTimeline(w http.ResponseWriter, r *http.Request, _ sessio
 		fromMs = v
 	}
 
-	samples, err := s.store.QueryMetricSamples(site, fromMs, toMs, 2000)
+	samples, err := s.store.QueryTimelineSamples(site, fromMs, toMs, 2000)
 	if err != nil {
-		writeJSONResp(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
 	events, err := s.store.QueryTimelineEvents(site, fromMs, toMs, 500)
 	if err != nil {
-		writeJSONResp(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
-	}
-	if samples == nil {
-		samples = []storage.MetricSample{}
-	}
-	if events == nil {
-		events = []storage.TimelineEvent{}
 	}
 	writeJSONResp(w, http.StatusOK, telemetry.SyncedTimelineResponse{
 		SiteID:    site,
 		FromMs:    fromMs,
 		ToMs:      toMs,
-		Samples:   samples,
-		Events:    events,
+		Samples:   nonNilSlice(samples),
+		Events:    nonNilSlice(events),
 		Diagnosis: telemetry.SummarizeWindow(samples, events),
 	})
 }
@@ -676,6 +686,7 @@ func (s *Server) handleSeedDemo(w http.ResponseWriter, r *http.Request, sess ses
 
 	// Inject 3 realistic tournament incident windows on ob-venue-1 so the synced 4-layer ECharts
 	// timeline immediately showcases ISP drop vs IPsec Rekey vs Tunnel Blackhole classification!
+	samples := make([]storage.MetricSample, 0, 90*len(sites))
 	for step := 0; step < 90; step++ {
 		ts := baseMs + int64(step)*30_000
 		for _, st := range sites {
@@ -691,55 +702,38 @@ func (s *Server) handleSeedDemo(w http.ResponseWriter, r *http.Request, sess ses
 			if st.id == "ob-venue-1" {
 				switch {
 				case step >= 22 && step <= 27: // Incident 1: Outer ISP jitter & loss
-					sm.L1OuterRTTMs = 148
-					sm.L1OuterLoss = 0.35
-					sm.L4UDPRTTMs = 156
-					sm.L4UDPP95Ms = 185
-					sm.L4UDPLoss = 0.35
+					sm.L1OuterRTTMs, sm.L1OuterLoss = 148, 0.35
+					sm.L4UDPRTTMs, sm.L4UDPP95Ms, sm.L4UDPLoss = 156, 185, 0.35
 				case step >= 50 && step <= 53: // Incident 2: IPsec CHILD down + rekey
-					sm.L2ChildState = 0
-					sm.L2Rekeys10m = 3
-					sm.L3RxBps = 0
-					sm.L3TxBps = 0
-					sm.L4UDPState = 0
-					sm.L4UDPLoss = 1.0
+					sm.L2ChildState, sm.L2Rekeys10m = 0, 3
+					sm.L3RxBps, sm.L3TxBps, sm.L4UDPState, sm.L4UDPLoss = 0, 0, 0, 1.0
 				case step >= 74 && step <= 78: // Incident 3: Tunnel UP but asymmetric blackhole
-					sm.L3TxBps = 14_000_000
-					sm.L3RxBps = 0
-					sm.L4UDPState = 0
-					sm.L4UDPLoss = 1.0
+					sm.L3TxBps, sm.L3RxBps, sm.L4UDPState, sm.L4UDPLoss = 14_000_000, 0, 0, 1.0
 				}
 			}
 			d := telemetry.Diagnose(sm, nil)
 			sm.RootCause = d.Code
 			sm.RootDetail = d.SummaryZH
-			_ = s.store.InsertMetricSample(sm)
+			samples = append(samples, sm)
 		}
 	}
-	_ = s.store.InsertTimelineEvent(storage.TimelineEvent{
-		TsMs: baseMs + 22*30_000, Layer: "L1_OUTER", Category: "ISP_LOSS_SPIKE", Severity: "warning",
-		SiteID: "ob-venue-1", Source: "self_hosted_hub", Title: "公网链路丢包率升高 (35%)", RootCause: telemetry.CauseISPOuterDegraded,
-	})
-	_ = s.store.InsertTimelineEvent(storage.TimelineEvent{
-		TsMs: baseMs + 50*30_000, Layer: "L2_IPSEC", Category: "CHILD_DOWN", Severity: "critical",
-		SiteID: "ob-venue-1", Source: "self_hosted_hub", Title: "IPsec 隧道断开 (DPD 超时)", RootCause: telemetry.CauseIPsecSAEvent,
-	})
-	_ = s.store.InsertTimelineEvent(storage.TimelineEvent{
-		TsMs: baseMs + 54*30_000, Layer: "L2_IPSEC", Category: "CHILD_UP", Severity: "info",
-		SiteID: "ob-venue-1", Source: "self_hosted_hub", Title: "IPsec 隧道已恢复",
-	})
-	_ = s.store.InsertTimelineEvent(storage.TimelineEvent{
-		TsMs: baseMs + 74*30_000, Layer: "L4_UDP", Category: "UDP_BLACKHOLE", Severity: "critical",
-		SiteID: "ob-venue-1", Source: "self_hosted_hub", Title: "隧道在线但内网探针 100% 丢包", RootCause: telemetry.CauseTunnelBlackholeAsymmetric,
-	})
+	_ = s.store.InsertMetricSamplesBatch(samples)
+	for _, ev := range []storage.TimelineEvent{
+		{TsMs: baseMs + 22*30_000, Layer: "L1_OUTER", Category: "ISP_LOSS_SPIKE", Severity: "warning", SiteID: "ob-venue-1", Source: "self_hosted_hub", Title: "公网链路丢包率升高 (35%)", RootCause: telemetry.CauseISPOuterDegraded},
+		{TsMs: baseMs + 50*30_000, Layer: "L2_IPSEC", Category: "CHILD_DOWN", Severity: "critical", SiteID: "ob-venue-1", Source: "self_hosted_hub", Title: "IPsec 隧道断开 (DPD 超时)", RootCause: telemetry.CauseIPsecSAEvent},
+		{TsMs: baseMs + 54*30_000, Layer: "L2_IPSEC", Category: "CHILD_UP", Severity: "info", SiteID: "ob-venue-1", Source: "self_hosted_hub", Title: "IPsec 隧道已恢复"},
+		{TsMs: baseMs + 74*30_000, Layer: "L4_UDP", Category: "UDP_BLACKHOLE", Severity: "critical", SiteID: "ob-venue-1", Source: "self_hosted_hub", Title: "隧道在线但内网探针 100% 丢包", RootCause: telemetry.CauseTunnelBlackholeAsymmetric},
+	} {
+		_ = s.store.InsertTimelineEvent(ev)
+	}
 	_ = s.store.RecordAudit(sess.Username, extractClientIP(r.RemoteAddr), "seed_demo_telemetry", "ob-venue-1", "PASS", nil)
-	writeJSONResp(w, http.StatusOK, map[string]any{"ok": true, "samples_seeded": 270})
+	writeJSONResp(w, http.StatusOK, map[string]any{"ok": true, "samples_seeded": len(samples)})
 }
 
 func (s *Server) handleSSEStream(w http.ResponseWriter, r *http.Request, _ sessionEntry) {
 	flusher, ok := w.(http.Flusher)
 	if !ok {
-		writeJSONResp(w, http.StatusInternalServerError, map[string]any{"error": "Streaming unsupported."})
+		writeErr(w, http.StatusInternalServerError, "Streaming unsupported.")
 		return
 	}
 	w.Header().Set("Content-Type", "text/event-stream")
@@ -750,8 +744,8 @@ func (s *Server) handleSSEStream(w http.ResponseWriter, r *http.Request, _ sessi
 
 	sendTick := func() {
 		nowMs := time.Now().UnixMilli()
-		samples, _ := s.store.QueryMetricSamples("", nowMs-60_000, nowMs+1000, 50)
-		events, _ := s.store.QueryTimelineEvents("", nowMs-60_000, nowMs+1000, 20)
+		samples, _ := s.store.LatestMetricSamplesBySite("", nowMs-60_000, nowMs+1000)
+		events, _ := s.store.QueryRecentTimelineEvents("", nowMs-60_000, nowMs+1000, 20)
 		payload, _ := json.Marshal(map[string]any{"ts_ms": nowMs, "samples": samples, "events": events})
 		fmt.Fprintf(w, "event: tick\ndata: %s\n\n", payload)
 		flusher.Flush()
@@ -787,8 +781,7 @@ func (s *Server) handleValidateYAML(w http.ResponseWriter, r *http.Request, _ se
 	var req struct {
 		YAMLContent string `json:"yaml_content"`
 	}
-	if err := decodeJSONBody(r, &req); err != nil {
-		writeJSONResp(w, http.StatusBadRequest, map[string]any{"error": "Invalid JSON."})
+	if !decodeReq(w, r, &req) {
 		return
 	}
 	p, err := profile.ParseProfile([]byte(req.YAMLContent))
@@ -814,8 +807,7 @@ func (s *Server) handleSaveProfile(w http.ResponseWriter, r *http.Request, sess 
 		Note              string `json:"note"`
 		Activate          bool   `json:"activate"`
 	}
-	if err := decodeJSONBody(r, &req); err != nil {
-		writeJSONResp(w, http.StatusBadRequest, map[string]any{"error": "Invalid JSON."})
+	if !decodeReq(w, r, &req) {
 		return
 	}
 	p, err := profile.ParseProfile([]byte(req.YAMLContent))
@@ -843,6 +835,26 @@ func (s *Server) handleSaveProfile(w http.ResponseWriter, r *http.Request, sess 
 	writeJSONResp(w, http.StatusOK, map[string]any{"status": "PASS", "id": rec.ID, "sha256": sha})
 }
 
+func (s *Server) parseProfileCached(yamlContent string) (*profile.Profile, error) {
+	s.profCacheMu.RLock()
+	if s.profCacheYAML == yamlContent && s.profCacheVal != nil {
+		p := s.profCacheVal
+		s.profCacheMu.RUnlock()
+		return p, nil
+	}
+	s.profCacheMu.RUnlock()
+
+	p, err := profile.ParseProfile([]byte(yamlContent))
+	if err != nil {
+		return nil, err
+	}
+	s.profCacheMu.Lock()
+	s.profCacheYAML = yamlContent
+	s.profCacheVal = p
+	s.profCacheMu.Unlock()
+	return p, nil
+}
+
 func (s *Server) loadStoredProfile(id string) (*storage.ProfileRecord, *profile.Profile, error) {
 	rec, err := s.store.GetProfile(id)
 	if err != nil {
@@ -851,7 +863,7 @@ func (s *Server) loadStoredProfile(id string) (*storage.ProfileRecord, *profile.
 	if rec == nil {
 		return nil, nil, fmt.Errorf("profile %q not found", id)
 	}
-	p, err := profile.ParseProfile([]byte(rec.YAMLContent))
+	p, err := s.parseProfileCached(rec.YAMLContent)
 	if err != nil {
 		return rec, nil, err
 	}
@@ -936,12 +948,11 @@ func (s *Server) handleWriteSecret(w http.ResponseWriter, r *http.Request, sess 
 		SecretRef string `json:"secret_ref"`
 		PSKHex    string `json:"psk_hex"`
 	}
-	if err := decodeJSONBody(r, &req); err != nil {
-		writeJSONResp(w, http.StatusBadRequest, map[string]any{"error": "Invalid JSON."})
+	if !decodeReq(w, r, &req) {
 		return
 	}
 	if s.agent == nil {
-		writeJSONResp(w, http.StatusServiceUnavailable, map[string]any{"error": "Privileged Hub Agent is required to write root-owned PSK files."})
+		writeErr(w, http.StatusServiceUnavailable, "Privileged Hub Agent is required to write root-owned PSK files.")
 		return
 	}
 	var out map[string]any
@@ -951,7 +962,7 @@ func (s *Server) handleWriteSecret(w http.ResponseWriter, r *http.Request, sess 
 		PSKHex:    req.PSKHex,
 		Operator:  sess.Username,
 	}, &out); err != nil {
-		writeJSONResp(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+		writeErr(w, http.StatusBadRequest, err.Error())
 		return
 	}
 	_ = s.store.RecordAudit(sess.Username, extractClientIP(r.RemoteAddr), "write_secret", req.SiteID, "PASS", map[string]any{"secret_ref": req.SecretRef})
@@ -963,30 +974,24 @@ func (s *Server) handleRevealSecret(w http.ResponseWriter, r *http.Request, sess
 		SiteID    string `json:"site_id"`
 		SecretRef string `json:"secret_ref"`
 	}
-	if err := decodeJSONBody(r, &req); err != nil {
-		writeJSONResp(w, http.StatusBadRequest, map[string]any{"error": "Invalid JSON."})
+	if !decodeReq(w, r, &req) {
 		return
 	}
 	secretRef := strings.TrimSpace(req.SecretRef)
-	if secretRef == "" && strings.TrimSpace(req.SiteID) != "" {
-		if metas, err := s.store.ListSecretsMeta(); err == nil {
-			for _, m := range metas {
-				if m.SiteID == req.SiteID && m.Ref != "" {
-					secretRef = m.Ref
-					break
-				}
-			}
-		}
-		if secretRef == "" {
-			secretRef = fmt.Sprintf("file:/etc/ipsecvpn/secrets/%s.psk", strings.TrimSpace(req.SiteID))
+	sid := strings.TrimSpace(req.SiteID)
+	if secretRef == "" && sid != "" {
+		if m, err := s.store.FindSecretMetaBySite(sid); err == nil && m != nil && m.Ref != "" {
+			secretRef = m.Ref
+		} else {
+			secretRef = fmt.Sprintf("file:/etc/ipsecvpn/secrets/%s.psk", sid)
 		}
 	}
 	if secretRef == "" {
-		writeJSONResp(w, http.StatusBadRequest, map[string]any{"error": "site_id or secret_ref is required."})
+		writeErr(w, http.StatusBadRequest, "site_id or secret_ref is required.")
 		return
 	}
 	if s.agent == nil {
-		writeJSONResp(w, http.StatusServiceUnavailable, map[string]any{"error": "Privileged Hub Agent is required to read root-owned PSK files."})
+		writeErr(w, http.StatusServiceUnavailable, "Privileged Hub Agent is required to read root-owned PSK files.")
 		return
 	}
 	var res struct {
@@ -998,7 +1003,7 @@ func (s *Server) handleRevealSecret(w http.ResponseWriter, r *http.Request, sess
 		Operator:  sess.Username,
 		RemoteIP:  extractClientIP(r.RemoteAddr),
 	}, &res); err != nil {
-		writeJSONResp(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+		writeErr(w, http.StatusBadRequest, err.Error())
 		return
 	}
 	w.Header().Set("Cache-Control", "no-store")
@@ -1028,8 +1033,15 @@ func (s *Server) handleExportPeer(w http.ResponseWriter, r *http.Request, sess s
 	plaintextPSK := ""
 	if req.IncludePSK {
 		if sess.Role != "admin" {
-			writeJSONResp(w, http.StatusForbidden, map[string]any{"error": "Admin role required to export plaintext PSK."})
+			writeErr(w, http.StatusForbidden, "Admin role required to export plaintext PSK.")
 			return
+		}
+		if strings.TrimSpace(req.ConfirmPassword) != "" {
+			u, uerr := s.store.GetUser(sess.Username)
+			if uerr != nil || u == nil || !VerifyPassword(u.PasswordHash, req.ConfirmPassword) {
+				writeErr(w, http.StatusUnauthorized, "Invalid confirmation password.")
+				return
+			}
 		}
 		var secretRef string
 		for _, sl := range p.SiteLinks {
@@ -1116,40 +1128,41 @@ func (s *Server) handleExportPeer(w http.ResponseWriter, r *http.Request, sess s
 	}
 }
 
-func (s *Server) handleTunnelReconnect(w http.ResponseWriter, r *http.Request, sess sessionEntry) {
-	site := strings.TrimSpace(r.PathValue("site"))
-	if site == "" {
-		writeJSONResp(w, http.StatusBadRequest, map[string]any{"error": "Site ID is required."})
-		return
-	}
+func (s *Server) execTunnelOp(w http.ResponseWriter, r *http.Request, sess sessionEntry, site, method string, params any, auditOp, demoTitle, okTitle string, detail map[string]any) {
+	ip := extractClientIP(r.RemoteAddr)
 	if s.agent == nil {
 		if s.cfg.DemoMode {
 			_ = s.store.InsertTimelineEvent(storage.TimelineEvent{
-				TsMs: time.Now().UnixMilli(), Layer: "L2_IPSEC", Category: "TUNNEL_RECONNECT", Severity: "info",
-				SiteID: site, Source: "web_console", Title: fmt.Sprintf("已触发站点 %s 隧道重连 (演示模式)", site),
+				TsMs: time.Now().UnixMilli(), Layer: "L2_IPSEC", Category: strings.ToUpper(auditOp), Severity: "info",
+				SiteID: site, Source: "web_console", Title: demoTitle,
 			})
-			_ = s.store.RecordAudit(sess.Username, extractClientIP(r.RemoteAddr), "tunnel_reconnect", site, "PASS", map[string]any{"demo": true})
-			writeJSONResp(w, http.StatusOK, map[string]any{"status": "PASS", "site": site, "demo": true})
+			demoAudit := map[string]any{"demo": true}
+			for k, v := range detail {
+				demoAudit[k] = v
+			}
+			_ = s.store.RecordAudit(sess.Username, ip, auditOp, site, "PASS", demoAudit)
+			resp := map[string]any{"status": "PASS", "site": site, "demo": true}
+			for k, v := range detail {
+				resp[k] = v
+			}
+			writeJSONResp(w, http.StatusOK, resp)
 			return
 		}
-		writeJSONResp(w, http.StatusServiceUnavailable, map[string]any{"error": "Gateway Agent is offline."})
+		writeErr(w, http.StatusServiceUnavailable, "Gateway Agent is offline.")
 		return
 	}
 	var out map[string]any
-	err := s.agent.Call(r.Context(), rpc.MethodReconnect, rpc.ReconnectParams{
-		Site:     site,
-		Operator: sess.Username,
-	}, &out)
+	err := s.agent.Call(r.Context(), method, params, &out)
 	status := "PASS"
 	if err != nil {
 		status = "FAIL"
 	} else {
 		_ = s.store.InsertTimelineEvent(storage.TimelineEvent{
-			TsMs: time.Now().UnixMilli(), Layer: "L2_IPSEC", Category: "TUNNEL_RECONNECT", Severity: "info",
-			SiteID: site, Source: "web_console", Title: fmt.Sprintf("操作人 %s 触发站点 %s 隧道重连", sess.Username, site),
+			TsMs: time.Now().UnixMilli(), Layer: "L2_IPSEC", Category: strings.ToUpper(auditOp), Severity: "info",
+			SiteID: site, Source: "web_console", Title: okTitle,
 		})
 	}
-	_ = s.store.RecordAudit(sess.Username, extractClientIP(r.RemoteAddr), "tunnel_reconnect", site, status, nil)
+	_ = s.store.RecordAudit(sess.Username, ip, auditOp, site, status, detail)
 	if err != nil {
 		writeJSONResp(w, http.StatusBadRequest, map[string]any{"status": "FAIL", "error": err.Error()})
 		return
@@ -1157,10 +1170,20 @@ func (s *Server) handleTunnelReconnect(w http.ResponseWriter, r *http.Request, s
 	writeJSONResp(w, http.StatusOK, out)
 }
 
+func (s *Server) handleTunnelReconnect(w http.ResponseWriter, r *http.Request, sess sessionEntry) {
+	site := strings.TrimSpace(r.PathValue("site"))
+	if site == "" {
+		writeErr(w, http.StatusBadRequest, "Site ID is required.")
+		return
+	}
+	s.execTunnelOp(w, r, sess, site, rpc.MethodReconnect, rpc.ReconnectParams{Site: site, Operator: sess.Username},
+		"tunnel_reconnect", fmt.Sprintf("已触发站点 %s 隧道重连 (演示模式)", site), fmt.Sprintf("操作人 %s 触发站点 %s 隧道重连", sess.Username, site), nil)
+}
+
 func (s *Server) handleTunnelRekey(w http.ResponseWriter, r *http.Request, sess sessionEntry) {
 	site := strings.TrimSpace(r.PathValue("site"))
 	if site == "" {
-		writeJSONResp(w, http.StatusBadRequest, map[string]any{"error": "Site ID is required."})
+		writeErr(w, http.StatusBadRequest, "Site ID is required.")
 		return
 	}
 	var req struct {
@@ -1171,54 +1194,23 @@ func (s *Server) handleTunnelRekey(w http.ResponseWriter, r *http.Request, sess 
 		req.Kind = "child"
 	}
 	if req.Kind != "child" && req.Kind != "ike" {
-		writeJSONResp(w, http.StatusBadRequest, map[string]any{"error": "kind must be 'child' or 'ike'."})
+		writeErr(w, http.StatusBadRequest, "kind must be 'child' or 'ike'.")
 		return
 	}
-	if s.agent == nil {
-		if s.cfg.DemoMode {
-			_ = s.store.InsertTimelineEvent(storage.TimelineEvent{
-				TsMs: time.Now().UnixMilli(), Layer: "L2_IPSEC", Category: "TUNNEL_REKEY", Severity: "info",
-				SiteID: site, Source: "web_console", Title: fmt.Sprintf("已触发站点 %s %s SA 重协商 (演示模式)", site, strings.ToUpper(req.Kind)),
-			})
-			_ = s.store.RecordAudit(sess.Username, extractClientIP(r.RemoteAddr), "tunnel_rekey", site, "PASS", map[string]any{"kind": req.Kind, "demo": true})
-			writeJSONResp(w, http.StatusOK, map[string]any{"status": "PASS", "site": site, "kind": req.Kind, "demo": true})
-			return
-		}
-		writeJSONResp(w, http.StatusServiceUnavailable, map[string]any{"error": "Gateway Agent is offline."})
-		return
-	}
-	var out map[string]any
-	err := s.agent.Call(r.Context(), rpc.MethodRekey, rpc.RekeyParams{
-		Site:     site,
-		Kind:     req.Kind,
-		Operator: sess.Username,
-	}, &out)
-	status := "PASS"
-	if err != nil {
-		status = "FAIL"
-	} else {
-		_ = s.store.InsertTimelineEvent(storage.TimelineEvent{
-			TsMs: time.Now().UnixMilli(), Layer: "L2_IPSEC", Category: "TUNNEL_REKEY", Severity: "info",
-			SiteID: site, Source: "web_console", Title: fmt.Sprintf("操作人 %s 触发站点 %s %s SA 重协商", sess.Username, site, strings.ToUpper(req.Kind)),
-		})
-	}
-	_ = s.store.RecordAudit(sess.Username, extractClientIP(r.RemoteAddr), "tunnel_rekey", site, status, map[string]any{"kind": req.Kind})
-	if err != nil {
-		writeJSONResp(w, http.StatusBadRequest, map[string]any{"status": "FAIL", "error": err.Error()})
-		return
-	}
-	writeJSONResp(w, http.StatusOK, out)
+	s.execTunnelOp(w, r, sess, site, rpc.MethodRekey, rpc.RekeyParams{Site: site, Kind: req.Kind, Operator: sess.Username},
+		"tunnel_rekey", fmt.Sprintf("已触发站点 %s %s SA 重协商 (演示模式)", site, strings.ToUpper(req.Kind)),
+		fmt.Sprintf("操作人 %s 触发站点 %s %s SA 重协商", sess.Username, site, strings.ToUpper(req.Kind)), map[string]any{"kind": req.Kind})
 }
 
 func (s *Server) handleTunnelDiagnostics(w http.ResponseWriter, r *http.Request, _ sessionEntry) {
 	site := strings.TrimSpace(r.PathValue("site"))
 	if site == "" {
-		writeJSONResp(w, http.StatusBadRequest, map[string]any{"error": "Site ID is required."})
+		writeErr(w, http.StatusBadRequest, "Site ID is required.")
 		return
 	}
 	if s.agent == nil {
 		nowMs := time.Now().UnixMilli()
-		evs, _ := s.store.QueryTimelineEvents(site, nowMs-24*60*60_000, nowMs+1000, 15)
+		evs, _ := s.store.QueryRecentTimelineEvents(site, nowMs-24*60*60_000, nowMs+1000, 15)
 		if s.cfg.DemoMode {
 			writeJSONResp(w, http.StatusOK, map[string]any{
 				"site_id":         site,
@@ -1307,6 +1299,34 @@ func (s *Server) handleFailoverStatus(w http.ResponseWriter, _ *http.Request, _ 
 	writeJSONResp(w, http.StatusOK, map[string]any{"status": "PASS", "state": st})
 }
 
+func (s *Server) withFailoverCtrl(threshold int, fn func(*failover.Controller) error) error {
+	s.failoverMu.Lock()
+	defer s.failoverMu.Unlock()
+	ctrl, err := failover.NewController(s.cfg.FailoverStateFile, threshold, 180)
+	if err != nil {
+		return err
+	}
+	return fn(ctrl)
+}
+
+func (s *Server) setFailoverGate(ctx context.Context, locked bool, operator string, out map[string]any) {
+	if s.agent == nil {
+		return
+	}
+	var gate map[string]any
+	if err := s.agent.Call(ctx, rpc.MethodFailoverGate, rpc.FailoverGateParams{Locked: locked, Operator: operator}, &gate); err == nil {
+		out["hub_gate"] = gate
+	}
+}
+
+func (s *Server) isAgentOnline(ctx context.Context) bool {
+	if s.agent == nil {
+		return false
+	}
+	var ping map[string]any
+	return s.agent.Call(ctx, rpc.MethodPing, nil, &ping) == nil
+}
+
 func (s *Server) handleFailoverSwitchBackup(w http.ResponseWriter, r *http.Request, sess sessionEntry) {
 	var req struct {
 		Reason                string `json:"reason"`
@@ -1315,25 +1335,24 @@ func (s *Server) handleFailoverSwitchBackup(w http.ResponseWriter, r *http.Reque
 	}
 	_ = decodeJSONBody(r, &req)
 
-	s.failoverMu.Lock()
-	ctrl, err := failover.NewController(s.cfg.FailoverStateFile, 3, 180)
-	if err != nil {
-		s.failoverMu.Unlock()
-		writeJSONResp(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+	var (
+		curState      failover.State
+		peerCfg       PeerHubConfig
+		needPeerCheck bool
+	)
+	if err := s.withFailoverCtrl(3, func(ctrl *failover.Controller) error {
+		curState = ctrl.State
+		if !req.ForceUnverifiedBackup && ctrl.State.Mode != "BACKUP_LOCKED" && ctrl.State.HubRole != "backup" {
+			if loaded, perr := s.loadPeerHubConfig(); perr == nil && loaded.isConfiguredAndEnabled() {
+				peerCfg = loaded
+				needPeerCheck = true
+			}
+		}
+		return nil
+	}); err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	var peerCfg PeerHubConfig
-	needPeerCheck := false
-	if !req.ForceUnverifiedBackup && ctrl.State.Mode != "BACKUP_LOCKED" && ctrl.State.HubRole != "backup" {
-		if loaded, perr := s.loadPeerHubConfig(); perr == nil &&
-			loaded.Enabled &&
-			strings.TrimSpace(loaded.PeerURL) != "" &&
-			strings.TrimSpace(loaded.SharedToken) != "" {
-			peerCfg = loaded
-			needPeerCheck = true
-		}
-	}
-	s.failoverMu.Unlock()
 
 	var peerCheckPtr *PeerCheckResult
 	if needPeerCheck {
@@ -1350,33 +1369,26 @@ func (s *Server) handleFailoverSwitchBackup(w http.ResponseWriter, r *http.Reque
 				"action":     "REJECT_PEER_NOT_READY",
 				"detail":     "Peer backup gateway is not ready for takeover; verify backup tunnels before locking primary.",
 				"peer_check": check,
-				"state":      ctrl.State,
+				"state":      curState,
 			})
 			return
 		}
 	}
 
-	s.failoverMu.Lock()
-	ctrl, err = failover.NewController(s.cfg.FailoverStateFile, 3, 180)
-	if err != nil {
-		s.failoverMu.Unlock()
-		writeJSONResp(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
-		return
-	}
-	out, err := ctrl.ManualSwitchToBackup(sess.Username, true, req.Reason, 0)
-	s.failoverMu.Unlock()
-	if err != nil {
-		writeJSONResp(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+	var out map[string]any
+	if err := s.withFailoverCtrl(3, func(ctrl *failover.Controller) error {
+		var cerr error
+		out, cerr = ctrl.ManualSwitchToBackup(sess.Username, true, req.Reason, 0)
+		return cerr
+	}); err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
 	if peerCheckPtr != nil {
 		out["peer_check"] = peerCheckPtr
 	}
-	if req.ApplyGate && s.agent != nil && out["action"] != "NOOP_ALREADY_BACKUP" {
-		var gate map[string]any
-		if gerr := s.agent.Call(r.Context(), rpc.MethodFailoverGate, rpc.FailoverGateParams{Locked: true, Operator: sess.Username}, &gate); gerr == nil {
-			out["hub_gate"] = gate
-		}
+	if req.ApplyGate && out["action"] != "NOOP_ALREADY_BACKUP" {
+		s.setFailoverGate(r.Context(), true, sess.Username, out)
 	}
 	_ = s.store.RecordAudit(sess.Username, extractClientIP(r.RemoteAddr), "failover_switch_backup", "hub", "PASS", req)
 	writeJSONResp(w, http.StatusOK, out)
@@ -1389,24 +1401,17 @@ func (s *Server) handleFailoverFailback(w http.ResponseWriter, r *http.Request, 
 	}
 	_ = decodeJSONBody(r, &req)
 
-	s.failoverMu.Lock()
-	ctrl, err := failover.NewController(s.cfg.FailoverStateFile, 3, 180)
-	if err != nil {
-		s.failoverMu.Unlock()
-		writeJSONResp(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+	var out map[string]any
+	if err := s.withFailoverCtrl(3, func(ctrl *failover.Controller) error {
+		var cerr error
+		out, cerr = ctrl.ConfirmFailback(sess.Username, true, req.Force, 0)
+		return cerr
+	}); err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	out, err := ctrl.ConfirmFailback(sess.Username, true, req.Force, 0)
-	s.failoverMu.Unlock()
-	if err != nil {
-		writeJSONResp(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
-		return
-	}
-	if out["status"] == "PASS" && req.ApplyGate && s.agent != nil {
-		var gate map[string]any
-		if gerr := s.agent.Call(r.Context(), rpc.MethodFailoverGate, rpc.FailoverGateParams{Locked: false, Operator: sess.Username}, &gate); gerr == nil {
-			out["hub_gate"] = gate
-		}
+	if out["status"] == "PASS" && req.ApplyGate {
+		s.setFailoverGate(r.Context(), false, sess.Username, out)
 	}
 	_ = s.store.RecordAudit(sess.Username, extractClientIP(r.RemoteAddr), "failover_failback", "hub", fmt.Sprint(out["status"]), req)
 	code := http.StatusOK
@@ -1420,22 +1425,16 @@ func (s *Server) handleFailoverSetRole(w http.ResponseWriter, r *http.Request, s
 	var req struct {
 		Role string `json:"role"`
 	}
-	if err := decodeJSONBody(r, &req); err != nil {
-		writeJSONResp(w, http.StatusBadRequest, map[string]any{"error": "Invalid JSON."})
+	if !decodeReq(w, r, &req) {
 		return
 	}
-
-	s.failoverMu.Lock()
-	ctrl, err := failover.NewController(s.cfg.FailoverStateFile, 3, 180)
-	if err != nil {
-		s.failoverMu.Unlock()
-		writeJSONResp(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
-		return
-	}
-	out, err := ctrl.SetHubRole(req.Role, sess.Username, 0)
-	s.failoverMu.Unlock()
-	if err != nil {
-		writeJSONResp(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+	var out map[string]any
+	if err := s.withFailoverCtrl(3, func(ctrl *failover.Controller) error {
+		var cerr error
+		out, cerr = ctrl.SetHubRole(req.Role, sess.Username, 0)
+		return cerr
+	}); err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
 	_ = s.store.RecordAudit(sess.Username, extractClientIP(r.RemoteAddr), "failover_set_role", req.Role, fmt.Sprint(out["status"]), nil)
@@ -1666,6 +1665,9 @@ func (s *Server) handlePutSecurity(w http.ResponseWriter, r *http.Request, sess 
 	if req.RetentionDays >= 1 && req.RetentionDays <= 90 {
 		_ = s.store.SetKV("retention_days", strconv.Itoa(req.RetentionDays))
 	}
+	s.secMu.Lock()
+	s.secLoaded = false
+	s.secMu.Unlock()
 	_ = s.store.RecordAudit(sess.Username, extractClientIP(r.RemoteAddr), "update_security_settings", "web", "PASS", req)
 	writeJSONResp(w, http.StatusOK, map[string]any{"ok": true})
 }
@@ -1781,23 +1783,14 @@ func (s *Server) handleHostNetwork(w http.ResponseWriter, _ *http.Request, _ ses
 
 func (s *Server) handlePrometheusMetrics(w http.ResponseWriter, r *http.Request) {
 	// Loopback scrape is permitted without cookie; non-loopback requires authenticated session.
-	if !strings.HasPrefix(r.RemoteAddr, "127.0.0.1:") && !strings.HasPrefix(r.RemoteAddr, "[::1]:") {
+	if !isLoopbackAddr(r.RemoteAddr) {
 		if _, ok := s.currentSession(r); !ok {
 			w.WriteHeader(http.StatusUnauthorized)
 			return
 		}
 	}
 	now := time.Now().UnixMilli()
-	samples, _ := s.store.QueryMetricSamples("", now-5*60_000, now+1000, 300)
-	latest := make(map[string]storage.MetricSample)
-	for _, sm := range samples {
-		latest[sm.SiteID] = sm
-	}
-	list := make([]storage.MetricSample, 0, len(latest))
-	for _, sm := range latest {
-		list = append(list, sm)
-	}
-	sort.Slice(list, func(i, j int) bool { return list[i].SiteID < list[j].SiteID })
+	list, _ := s.store.LatestMetricSamplesBySite("", now-5*60_000, now+1000)
 	w.Header().Set("Content-Type", "text/plain; version=0.0.4")
 	_, _ = w.Write([]byte(telemetry.RenderPrometheusMetrics(len(list) > 0, "READY", list)))
 }
@@ -1831,6 +1824,13 @@ func (s *Server) spaHandler() http.Handler {
 	})
 }
 
+func nonNilSlice[T any](s []T) []T {
+	if s == nil {
+		return []T{}
+	}
+	return s
+}
+
 func decodeJSONBody(r *http.Request, dst any) error {
 	raw, err := io.ReadAll(io.LimitReader(r.Body, 1024*1024))
 	if err != nil {
@@ -1840,6 +1840,18 @@ func decodeJSONBody(r *http.Request, dst any) error {
 		return nil
 	}
 	return json.Unmarshal(raw, dst)
+}
+
+func decodeReq(w http.ResponseWriter, r *http.Request, dst any) bool {
+	if err := decodeJSONBody(r, dst); err != nil {
+		writeErr(w, http.StatusBadRequest, "Invalid JSON.")
+		return false
+	}
+	return true
+}
+
+func writeErr(w http.ResponseWriter, status int, msg string) {
+	writeJSONResp(w, status, map[string]any{"error": msg})
 }
 
 func writeJSONResp(w http.ResponseWriter, status int, payload any) {

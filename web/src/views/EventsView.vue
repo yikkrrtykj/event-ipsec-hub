@@ -1,13 +1,22 @@
 <script setup lang="ts">
 import { computed, onMounted, ref, watch } from 'vue'
 import { Download, RotateCcw, Search, Activity } from 'lucide-vue-next'
-import { api, downloadTextFile, fmtDateTime, type TimelineEvent } from '../api'
-import { eventCategoryLabel, sourceLabel, t } from '../i18n'
+import { api, downloadTextFile, fmtDateTime, toLocalInput, type TimelineEvent } from '../api'
+import { eventCategoryLabel, layerLabel, sourceLabel, t } from '../i18n'
 import StatusDot from '../components/StatusDot.vue'
 import { toast } from '../toast'
 
 const props = defineProps<{ initialSite?: string }>()
 const emit = defineEmits<{ (e: 'navigate', tab: string, site?: string, focusTsMs?: number): void }>()
+
+const presets = [
+  ['1h', 'range1h'],
+  ['6h', 'range6h'],
+  ['24h', 'range24h'],
+  ['7d', 'range7d'],
+  ['all', 'allTime']
+] as const
+const layerOpts = ['L1_OUTER', 'L2_IPSEC', 'L3_XFRM', 'L4_UDP', 'FAILOVER', 'OPS', 'ALERT']
 
 const events = ref<TimelineEvent[]>([])
 const total = ref(0)
@@ -27,12 +36,6 @@ const activePreset = ref<'1h' | '6h' | '24h' | '7d' | 'all' | 'custom'>('1h')
 
 const totalPages = computed(() => Math.max(1, Math.ceil(total.value / pageSize.value)))
 
-function toLocalInput(ms: number): string {
-  const d = new Date(ms)
-  const pad = (n: number) => String(n).padStart(2, '0')
-  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}`
-}
-
 function applyPreset(preset: '1h' | '6h' | '24h' | '7d' | 'all') {
   activePreset.value = preset
   if (preset === 'all') {
@@ -47,15 +50,10 @@ function applyPreset(preset: '1h' | '6h' | '24h' | '7d' | 'all') {
   search(1)
 }
 
-function onCustomTimeChange() {
-  activePreset.value = 'custom'
-}
-
 async function loadSites() {
   try {
     const ov = await api<any>('/api/v1/overview')
-    const ids: string[] = (ov.sites || []).map((r: any) => r.sample.site_id)
-    siteOptions.value = Array.from(new Set(ids))
+    siteOptions.value = Array.from(new Set((ov.sites || []).map((r: any) => r.sample.site_id)))
   } catch {
     // ignore
   }
@@ -74,13 +72,11 @@ async function search(targetPage = page.value) {
     if (severity.value) params.set('severity', severity.value)
     if (layer.value) params.set('layer', layer.value)
     if (keyword.value.trim()) params.set('q', keyword.value.trim())
-    if (startTime.value) {
-      const fromMs = new Date(startTime.value).getTime()
-      if (!Number.isNaN(fromMs) && fromMs > 0) params.set('from', String(fromMs))
-    }
-    if (endTime.value) {
-      const toMs = new Date(endTime.value).getTime()
-      if (!Number.isNaN(toMs) && toMs > 0) params.set('to', String(toMs))
+    for (const [key, raw] of [['from', startTime.value], ['to', endTime.value]] as const) {
+      if (raw) {
+        const ms = new Date(raw).getTime()
+        if (!Number.isNaN(ms) && ms > 0) params.set(key, String(ms))
+      }
     }
     const res = await api<{ events: TimelineEvent[]; total: number }>(`/api/v1/events?${params}`)
     events.value = res.events || []
@@ -100,35 +96,16 @@ function resetFilters() {
   applyPreset('1h')
 }
 
-function layerText(l: string): string {
-  const m: Record<string, string> = {
-    L1_OUTER: t('layerL1'),
-    L2_IPSEC: t('layerL2'),
-    L3_XFRM: t('layerL3'),
-    L4_UDP: t('layerL4'),
-    FAILOVER: t('layerFailover'),
-    OPS: t('layerOps'),
-    ALERT: t('layerAlert')
-  }
-  return m[l] || l || '-'
-}
-
 function exportCSV() {
   const esc = (v: any) => `"${String(v ?? '').replace(/"/g, '""')}"`
   const header = ['Time', 'Severity', 'Layer', 'Site', 'Category', 'Source', 'RootCause', 'Message']
   const rows = events.value.map((ev) => [
-    fmtDateTime(ev.ts_ms),
-    ev.severity,
-    ev.layer,
-    ev.site_id,
-    ev.category,
-    ev.source,
-    ev.root_cause,
-    ev.title
+    fmtDateTime(ev.ts_ms), ev.severity, ev.layer, ev.site_id, ev.category, ev.source, ev.root_cause, ev.title
   ])
   const csv = '\uFEFF' + [header, ...rows].map((r) => r.map(esc).join(',')).join('\n')
-  downloadTextFile(`vpn-events-page${page.value}.csv`, csv)
-  toast.success(`vpn-events-page${page.value}.csv`)
+  const name = `vpn-events-page${page.value}.csv`
+  downloadTextFile(name, csv)
+  toast.success(name)
 }
 
 watch(() => props.initialSite, (v) => {
@@ -156,20 +133,21 @@ onMounted(async () => {
 
     <div v-if="errMsg" class="alert-banner alert-critical">{{ errMsg }}</div>
 
-    <!-- Search & Time Range Filter Card -->
     <div class="card">
       <div class="row" style="margin-bottom: 12px;">
-        <button class="btn" :class="activePreset === '1h' ? '' : 'btn-secondary'" @click="applyPreset('1h')">{{ t('range1h') }}</button>
-        <button class="btn" :class="activePreset === '6h' ? '' : 'btn-secondary'" @click="applyPreset('6h')">{{ t('range6h') }}</button>
-        <button class="btn" :class="activePreset === '24h' ? '' : 'btn-secondary'" @click="applyPreset('24h')">{{ t('range24h') }}</button>
-        <button class="btn" :class="activePreset === '7d' ? '' : 'btn-secondary'" @click="applyPreset('7d')">{{ t('range7d') }}</button>
-        <button class="btn" :class="activePreset === 'all' ? '' : 'btn-secondary'" @click="applyPreset('all')">{{ t('allTime') }}</button>
+        <button
+          v-for="[id, key] in presets"
+          :key="id"
+          class="btn"
+          :class="activePreset === id ? '' : 'btn-secondary'"
+          @click="applyPreset(id)"
+        >{{ t(key) }}</button>
         <div class="spacer"></div>
         <div class="row">
           <label class="muted">{{ t('startTime') }}</label>
-          <input v-model="startTime" type="datetime-local" class="input" style="width: 195px;" @change="onCustomTimeChange" />
+          <input v-model="startTime" type="datetime-local" class="input" style="width: 195px;" @change="activePreset = 'custom'" />
           <label class="muted">{{ t('endTime') }}</label>
-          <input v-model="endTime" type="datetime-local" class="input" style="width: 195px;" @change="onCustomTimeChange" />
+          <input v-model="endTime" type="datetime-local" class="input" style="width: 195px;" @change="activePreset = 'custom'" />
         </div>
       </div>
 
@@ -188,22 +166,10 @@ onMounted(async () => {
 
         <select v-model="layer" class="select" style="width: 155px;" @change="search(1)">
           <option value="">{{ t('allLayers') }}</option>
-          <option value="L1_OUTER">{{ t('layerL1') }}</option>
-          <option value="L2_IPSEC">{{ t('layerL2') }}</option>
-          <option value="L3_XFRM">{{ t('layerL3') }}</option>
-          <option value="L4_UDP">{{ t('layerL4') }}</option>
-          <option value="FAILOVER">{{ t('layerFailover') }}</option>
-          <option value="OPS">{{ t('layerOps') }}</option>
-          <option value="ALERT">{{ t('layerAlert') }}</option>
+          <option v-for="l in layerOpts" :key="l" :value="l">{{ layerLabel(l) }}</option>
         </select>
 
-        <input
-          v-model="keyword"
-          class="input"
-          style="flex: 1; min-width: 200px;"
-          :placeholder="t('keywordPh')"
-          @keyup.enter="search(1)"
-        />
+        <input v-model="keyword" class="input" style="flex: 1; min-width: 200px;" :placeholder="t('keywordPh')" @keyup.enter="search(1)" />
         <button class="btn" :disabled="loading" @click="search(1)">
           <Search :size="14" :stroke-width="1.75" />
           {{ t('btnSearch') }}
@@ -215,19 +181,18 @@ onMounted(async () => {
       </div>
     </div>
 
-    <!-- Paginated Event Results -->
     <div class="card card-flush">
       <table v-if="events.length" class="table">
         <thead>
           <tr>
-            <th style="width: 165px;">{{ t('colTime') }}</th>
-            <th style="width: 90px;">{{ t('colLevel') }}</th>
-            <th style="width: 120px;">{{ t('colLayer') }}</th>
-            <th style="width: 130px;">{{ t('colSite') }}</th>
-            <th style="width: 160px;">{{ t('colEvent') }}</th>
-            <th style="width: 110px;">{{ t('colSource') }}</th>
-            <th>{{ t('colDetail') }}</th>
-            <th style="width: 110px;">{{ t('colAction') }}</th>
+            <th style="width: 150px;">{{ t('colTime') }}</th>
+            <th style="width: 78px;">{{ t('colLevel') }}</th>
+            <th style="width: 108px;">{{ t('colLayer') }}</th>
+            <th style="width: 112px;">{{ t('colSite') }}</th>
+            <th style="width: 128px;">{{ t('colEvent') }}</th>
+            <th style="width: 92px;">{{ t('colSource') }}</th>
+            <th style="min-width: 190px;">{{ t('colDetail') }}</th>
+            <th style="width: 96px;">{{ t('colAction') }}</th>
           </tr>
         </thead>
         <tbody>
@@ -239,27 +204,21 @@ onMounted(async () => {
                 :label="ev.severity === 'critical' ? t('sevCritical') : ev.severity === 'warning' ? t('sevWarning') : t('sevInfo')"
               />
             </td>
-            <td class="muted">{{ layerText(ev.layer) }}</td>
+            <td class="muted">{{ layerLabel(ev.layer) }}</td>
             <td>
               <a
                 v-if="ev.site_id"
                 href="#"
                 style="color: var(--text-main); text-decoration: underline; text-underline-offset: 3px; font-weight: 500;"
                 @click.prevent="emit('navigate', 'diagnostics', ev.site_id, ev.ts_ms)"
-              >
-                {{ ev.site_id }}
-              </a>
+              >{{ ev.site_id }}</a>
               <span v-else class="muted">-</span>
             </td>
             <td><span class="code-chip" :title="ev.category">{{ eventCategoryLabel(ev.category) }}</span></td>
             <td>{{ sourceLabel(ev.source) }}</td>
             <td>{{ ev.title }}</td>
             <td>
-              <button
-                v-if="ev.site_id"
-                class="btn btn-ghost btn-sm"
-                @click="emit('navigate', 'diagnostics', ev.site_id, ev.ts_ms)"
-              >
+              <button v-if="ev.site_id" class="btn btn-ghost btn-sm" @click="emit('navigate', 'diagnostics', ev.site_id, ev.ts_ms)">
                 <Activity :size="13" :stroke-width="1.75" />
                 {{ t('viewChartBtn') }}
               </button>
@@ -274,9 +233,7 @@ onMounted(async () => {
         <span class="muted" style="font-size: 12.5px;">{{ t('pageSummary', { total, page, pages: totalPages }) }}</span>
         <div class="spacer"></div>
         <select v-model.number="pageSize" class="select" style="width: 115px;" @change="search(1)">
-          <option :value="25">{{ t('perPage', { n: 25 }) }}</option>
-          <option :value="50">{{ t('perPage', { n: 50 }) }}</option>
-          <option :value="100">{{ t('perPage', { n: 100 }) }}</option>
+          <option v-for="n in [25, 50, 100]" :key="n" :value="n">{{ t('perPage', { n }) }}</option>
         </select>
         <button class="btn btn-secondary btn-sm" :disabled="page <= 1" @click="search(page - 1)">{{ t('prevPage') }}</button>
         <button class="btn btn-secondary btn-sm" :disabled="page >= totalPages" @click="search(page + 1)">{{ t('nextPage') }}</button>

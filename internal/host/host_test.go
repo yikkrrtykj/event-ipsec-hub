@@ -1,6 +1,7 @@
 package host
 
 import (
+	"encoding/json"
 	"strings"
 	"testing"
 )
@@ -182,6 +183,48 @@ func TestCheckFirewallDockerCoexistence(t *testing.T) {
 	}
 	if err := CheckFirewallObjects(unsafeDNAT); err == nil {
 		t.Fatal("expected Docker DNAT on UDP 4500 to be rejected")
+	}
+
+	// Real `nft -j` output uses json.Number and set/range expressions; must still block IPsec hijack.
+	for _, rhs := range []any{
+		json.Number("4500"),
+		map[string]any{"set": []any{json.Number("500"), json.Number("4500")}},
+		map[string]any{"range": []any{json.Number("4000"), json.Number("5000")}},
+	} {
+		numDNAT := []map[string]any{
+			{"chain": map[string]any{"family": "ip", "table": "nat", "name": "PREROUTING", "hook": "prerouting", "policy": "accept"}},
+			{"chain": map[string]any{"family": "ip", "table": "nat", "name": "DOCKER"}},
+			{"rule": map[string]any{
+				"family": "ip", "table": "nat", "chain": "PREROUTING",
+				"expr": []any{map[string]any{"jump": map[string]any{"target": "DOCKER"}}},
+			}},
+			{"rule": map[string]any{
+				"family": "ip", "table": "nat", "chain": "DOCKER",
+				"expr": []any{
+					map[string]any{"match": map[string]any{"op": "==", "left": map[string]any{"payload": map[string]any{"protocol": "udp", "field": "dport"}}, "right": rhs}},
+					map[string]any{"dnat": map[string]any{"addr": "172.17.0.2"}},
+				},
+			}},
+		}
+		if err := CheckFirewallObjects(numDNAT); err == nil {
+			t.Fatalf("expected Docker DNAT touching IPsec ports (%v) to be rejected", rhs)
+		}
+	}
+	espMasq := []map[string]any{
+		{"chain": map[string]any{"family": "ip", "table": "nat", "name": "POSTROUTING", "hook": "postrouting", "policy": "accept"}},
+		{"rule": map[string]any{
+			"family": "ip", "table": "nat", "chain": "POSTROUTING",
+			"expr": []any{
+				map[string]any{"match": map[string]any{"op": "==", "left": map[string]any{"payload": map[string]any{"protocol": "ip", "field": "protocol"}}, "right": json.Number("50")}},
+				map[string]any{"match": map[string]any{"op": "==", "left": map[string]any{"payload": map[string]any{"protocol": "ip", "field": "saddr"}}, "right": "10.0.0.1"}},
+				map[string]any{"match": map[string]any{"op": "==", "left": map[string]any{"payload": map[string]any{"protocol": "ip", "field": "daddr"}}, "right": "10.0.0.2"}},
+				map[string]any{"match": map[string]any{"op": "==", "left": map[string]any{"payload": map[string]any{"protocol": "udp", "field": "dport"}}, "right": json.Number("4500")}},
+				map[string]any{"masquerade": nil},
+			},
+		}},
+	}
+	if err := CheckFirewallObjects(espMasq); err == nil {
+		t.Fatal("expected masquerade matching IP protocol 50 / UDP 4500 via json.Number to be rejected")
 	}
 
 	// Real Ubuntu 24.04 iptables-nft JSON uses {"xt":{"type":"match"/"target","name":...}} expressions.

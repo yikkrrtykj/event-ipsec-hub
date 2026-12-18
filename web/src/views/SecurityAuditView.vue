@@ -2,9 +2,10 @@
 import { onMounted, ref } from 'vue'
 import QRCode from 'qrcode'
 import { Copy, Download, KeyRound, Plus, ShieldCheck } from 'lucide-vue-next'
-import { api, downloadTextFile, fmtDateTime } from '../api'
+import { api, downloadTextFile, fmtDateTime, toLocalInput } from '../api'
+import { useCopyFeedback } from '../composables'
 import { t } from '../i18n'
-import { copyToClipboard, toast } from '../toast'
+import { toast } from '../toast'
 import StatusDot from '../components/StatusDot.vue'
 
 const allowlistText = ref('')
@@ -16,20 +17,17 @@ const auditLogs = ref<any[]>([])
 const curPass = ref('')
 const newPass = ref('')
 const totpSecret = ref('')
-const totpURI = ref('')
 const totpQR = ref('')
 const totpCode = ref('')
-const copiedSecret = ref(false)
 const errMsg = ref('')
+const { copiedKey, copy } = useCopyFeedback(1500)
 
 async function load() {
   const [sec, aud] = await Promise.all([api('/api/v1/system/security'), api('/api/v1/audit')])
   allowlistText.value = (sec.allowlist || []).join('\n')
   currentClientIP.value = sec.current_client_ip || ''
   retentionDays.value = sec.retention_days || 14
-  if (sec.expires_at_ms > 0) {
-    expiresDate.value = new Date(sec.expires_at_ms).toISOString().slice(0, 16)
-  }
+  expiresDate.value = sec.expires_at_ms > 0 ? toLocalInput(sec.expires_at_ms) : ''
   auditLogs.value = aud.logs || []
 }
 
@@ -80,7 +78,6 @@ async function setupTOTP() {
   try {
     const res = await api('/api/v1/auth/totp/setup', { method: 'POST' })
     totpSecret.value = res.secret
-    totpURI.value = res.otpauth_uri
     totpQR.value = await QRCode.toDataURL(res.otpauth_uri, {
       width: 184,
       margin: 2,
@@ -93,13 +90,8 @@ async function setupTOTP() {
 }
 
 async function copyTotpSecret() {
-  if (!totpSecret.value) return
-  if (await copyToClipboard(totpSecret.value)) {
-    copiedSecret.value = true
+  if (totpSecret.value && (await copy(totpSecret.value, 'totp'))) {
     toast.success(t('btnCopied'))
-    setTimeout(() => {
-      copiedSecret.value = false
-    }, 1500)
   }
 }
 
@@ -110,7 +102,6 @@ async function enableTOTP() {
     toast.success(t('msgTotpEnabled'))
     totpCode.value = ''
     totpSecret.value = ''
-    totpURI.value = ''
     totpQR.value = ''
   } catch (e: any) {
     errMsg.value = e.message
@@ -201,7 +192,7 @@ onMounted(load)
                 <span class="code-chip">{{ totpSecret }}</span>
                 <button class="btn btn-secondary btn-sm" @click="copyTotpSecret">
                   <Copy :size="12" />
-                  <span>{{ copiedSecret ? t('btnCopied') : t('btnCopySecret') }}</span>
+                  <span>{{ copiedKey === 'totp' ? t('btnCopied') : t('btnCopySecret') }}</span>
                 </button>
               </div>
               <div class="row">

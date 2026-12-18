@@ -1,12 +1,14 @@
 package sa
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"net/netip"
 	"regexp"
-	"sort"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -215,40 +217,16 @@ func (i Ike) ChildMap() map[string]Child {
 }
 
 func (i Ike) EqualIdentity(other Ike) bool {
-	if i.Name != other.Name || i.UniqueID != other.UniqueID || i.Cookies != other.Cookies {
+	if i.Name != other.Name || i.UniqueID != other.UniqueID || i.Cookies != other.Cookies ||
+		!slices.Equal(i.ExtraUniqueIDs, other.ExtraUniqueIDs) ||
+		!slices.Equal(i.RetiredStates, other.RetiredStates) ||
+		(i.Child == nil) != (other.Child == nil) ||
+		(i.Child != nil && !i.Child.EqualIdentity(*other.Child)) {
 		return false
 	}
-	if len(i.ExtraUniqueIDs) != len(other.ExtraUniqueIDs) {
-		return false
-	}
-	for idx := range i.ExtraUniqueIDs {
-		if i.ExtraUniqueIDs[idx] != other.ExtraUniqueIDs[idx] {
-			return false
-		}
-	}
-	if (i.Child == nil) != (other.Child == nil) {
-		return false
-	}
-	if i.Child != nil && !i.Child.EqualIdentity(*other.Child) {
-		return false
-	}
-	if len(i.Children) != len(other.Children) {
-		return false
-	}
-	for idx := range i.Children {
-		if i.Children[idx].Name != other.Children[idx].Name || !i.Children[idx].Child.EqualIdentity(other.Children[idx].Child) {
-			return false
-		}
-	}
-	if len(i.RetiredStates) != len(other.RetiredStates) {
-		return false
-	}
-	for idx := range i.RetiredStates {
-		if i.RetiredStates[idx] != other.RetiredStates[idx] {
-			return false
-		}
-	}
-	return true
+	return slices.EqualFunc(i.Children, other.Children, func(a, b NamedChild) bool {
+		return a.Name == b.Name && a.Child.EqualIdentity(b.Child)
+	})
 }
 
 type Snapshot struct {
@@ -276,15 +254,7 @@ func (s *Snapshot) StateLabel() string {
 }
 
 func (s *Snapshot) EqualIdentity(other *Snapshot) bool {
-	if len(s.IKES) != len(other.IKES) {
-		return false
-	}
-	for i := range s.IKES {
-		if !s.IKES[i].EqualIdentity(other.IKES[i]) {
-			return false
-		}
-	}
-	return true
+	return slices.EqualFunc(s.IKES, other.IKES, func(a, b Ike) bool { return a.EqualIdentity(b) })
 }
 
 func sameStringSet(a, b []string) bool {
@@ -389,57 +359,34 @@ func extractVerifiedChildStates(row map[string]any, link manifest.Link) ([]State
 }
 
 func uniqueSortedUint64(in []uint64, exclude uint64) []uint64 {
-	if len(in) == 0 {
-		return nil
-	}
-	seen := make(map[uint64]struct{}, len(in))
-	out := make([]uint64, 0, len(in))
+	var out []uint64
 	for _, v := range in {
-		if v == 0 || v == exclude {
-			continue
+		if v != 0 && v != exclude {
+			out = append(out, v)
 		}
-		if _, ok := seen[v]; ok {
-			continue
-		}
-		seen[v] = struct{}{}
-		out = append(out, v)
 	}
 	if len(out) == 0 {
 		return nil
 	}
-	sort.Slice(out, func(i, j int) bool { return out[i] < out[j] })
-	return out
+	slices.Sort(out)
+	return slices.Compact(out)
 }
 
 func uniqueSortedStates(in []State) []State {
 	if len(in) == 0 {
 		return nil
 	}
-	seen := make(map[State]struct{}, len(in))
-	out := make([]State, 0, len(in))
-	for _, st := range in {
-		if _, ok := seen[st]; ok {
-			continue
-		}
-		seen[st] = struct{}{}
-		out = append(out, st)
-	}
-	sort.Slice(out, func(i, j int) bool {
-		if out[i].IfID != out[j].IfID {
-			return out[i].IfID < out[j].IfID
-		}
-		if out[i].ReqID != out[j].ReqID {
-			return out[i].ReqID < out[j].ReqID
-		}
-		if out[i].SPI != out[j].SPI {
-			return out[i].SPI < out[j].SPI
-		}
-		if out[i].Source != out[j].Source {
-			return out[i].Source < out[j].Source
-		}
-		return out[i].Destination < out[j].Destination
+	out := slices.Clone(in)
+	slices.SortFunc(out, func(a, b State) int {
+		return cmp.Or(
+			cmp.Compare(a.IfID, b.IfID),
+			cmp.Compare(a.ReqID, b.ReqID),
+			cmp.Compare(a.SPI, b.SPI),
+			cmp.Compare(a.Source, b.Source),
+			cmp.Compare(a.Destination, b.Destination),
+		)
 	})
-	return out
+	return slices.Compact(out)
 }
 
 func parseIKE(name string, row map[string]any, link manifest.Link) (Ike, error) {
@@ -610,11 +557,7 @@ func ParseVICI(events []map[string]any, m *manifest.DeploymentManifest) (*Snapsh
 			byName[name] = append(byName[name], row)
 		}
 	}
-	names := make([]string, 0, len(byName))
-	for name := range byName {
-		names = append(names, name)
-	}
-	sort.Strings(names)
+	names := slices.Sorted(maps.Keys(byName))
 
 	ikes := make([]Ike, 0, len(names))
 	for _, name := range names {
@@ -665,16 +608,18 @@ func ParseVICI(events []map[string]any, m *manifest.DeploymentManifest) (*Snapsh
 		if len(established) == 0 {
 			return nil, firstTransitionErr
 		}
-		sort.Slice(established, func(i, j int) bool {
-			a, b := established[i], established[j]
-			aHasChild, bHasChild := a.Child != nil, b.Child != nil
-			if aHasChild != bHasChild {
-				return aHasChild
+		slices.SortFunc(established, func(a, b Ike) int {
+			aHas, bHas := a.Child != nil, b.Child != nil
+			if aHas != bHas {
+				if aHas {
+					return -1
+				}
+				return 1
 			}
-			if len(a.Children) != len(b.Children) {
-				return len(a.Children) > len(b.Children)
-			}
-			return a.UniqueID > b.UniqueID
+			return cmp.Or(
+				cmp.Compare(len(b.Children), len(a.Children)),
+				cmp.Compare(b.UniqueID, a.UniqueID),
+			)
 		})
 
 		primary := established[0]
@@ -734,6 +679,39 @@ func tokenValue(tokens []string, key string) (string, error) {
 	return tokens[idx+1], nil
 }
 
+func splitXFRMLine(line string) (head, body, fields []string, ok bool) {
+	var segments [][]string
+	for _, seg := range strings.Split(line, `\`) {
+		if f := strings.Fields(seg); len(f) > 0 {
+			segments = append(segments, f)
+		}
+	}
+	if len(segments) < 2 || len(segments[0]) < 4 || segments[0][0] != "src" || segments[0][2] != "dst" {
+		return nil, nil, nil, false
+	}
+	for _, seg := range segments[1:] {
+		fields = append(fields, seg...)
+	}
+	return segments[0], segments[1], fields, true
+}
+
+func parseUintToken(tokens []string, key string, base int) (uint32, error) {
+	raw, err := tokenValue(tokens, key)
+	if err != nil {
+		return 0, err
+	}
+	v, err := positiveUint(raw, base)
+	return uint32(v), err
+}
+
+func parseIPv4Token(raw, label string) (string, error) {
+	ip, err := netip.ParseAddr(raw)
+	if err != nil || !ip.Is4() {
+		return "", errors.New("invalid " + label)
+	}
+	return ip.String(), nil
+}
+
 // ParseKernelStates parses `ip -o xfrm state list nokeys` output.
 func ParseKernelStates(output string) ([]State, error) {
 	var res []State
@@ -741,69 +719,39 @@ func ParseKernelStates(output string) ([]State, error) {
 		if strings.TrimSpace(line) == "" {
 			continue
 		}
-		var segments [][]string
-		for _, seg := range strings.Split(line, `\`) {
-			if f := strings.Fields(seg); len(f) > 0 {
-				segments = append(segments, f)
-			}
-		}
-		if len(segments) < 2 || len(segments[0]) < 4 || segments[0][0] != "src" || segments[0][2] != "dst" {
+		head, body, fields, ok := splitXFRMLine(line)
+		if !ok {
 			return nil, unowned("The kernel reported a non-project XFRM state.")
-		}
-		head, body := segments[0], segments[1]
-		var fields []string
-		for _, seg := range segments[1:] {
-			fields = append(fields, seg...)
 		}
 		proto, err1 := tokenValue(body, "proto")
 		mode, err2 := tokenValue(body, "mode")
-		if err1 != nil || err2 != nil || proto != "esp" || mode != "tunnel" {
+		if err1 != nil || err2 != nil || proto != "esp" || mode != "tunnel" ||
+			slices.ContainsFunc(fields, func(tok string) bool {
+				return tok == "mark" || tok == "output-mark" || tok == "output_mask"
+			}) {
 			return nil, unowned("The kernel reported a non-project XFRM state.")
 		}
-		for _, tok := range fields {
-			if tok == "mark" || tok == "output-mark" || tok == "output_mask" {
-				return nil, unowned("The kernel reported a non-project XFRM state.")
-			}
-		}
-		srcIP, err := netip.ParseAddr(head[1])
-		if err != nil || !srcIP.Is4() {
-			return nil, errors.New("invalid XFRM state src")
-		}
-		dstIP, err := netip.ParseAddr(head[3])
-		if err != nil || !dstIP.Is4() {
-			return nil, errors.New("invalid XFRM state dst")
-		}
-		spiStr, err := tokenValue(body, "spi")
+		srcIP, err := parseIPv4Token(head[1], "XFRM state src")
 		if err != nil {
 			return nil, err
 		}
-		reqStr, err := tokenValue(body, "reqid")
+		dstIP, err := parseIPv4Token(head[3], "XFRM state dst")
 		if err != nil {
 			return nil, err
 		}
-		ifStr, err := tokenValue(fields, "if_id")
+		spi, err := parseUintToken(body, "spi", 0)
 		if err != nil {
 			return nil, err
 		}
-		spi, err := positiveUint(spiStr, 0)
+		reqID, err := parseUintToken(body, "reqid", 10)
 		if err != nil {
 			return nil, err
 		}
-		reqID, err := positiveUint(reqStr, 10)
+		ifID, err := parseUintToken(fields, "if_id", 0)
 		if err != nil {
 			return nil, err
 		}
-		ifID, err := positiveUint(ifStr, 0)
-		if err != nil {
-			return nil, err
-		}
-		res = append(res, State{
-			Source:      srcIP.String(),
-			Destination: dstIP.String(),
-			SPI:         uint32(spi),
-			ReqID:       uint32(reqID),
-			IfID:        uint32(ifID),
-		})
+		res = append(res, State{Source: srcIP, Destination: dstIP, SPI: spi, ReqID: reqID, IfID: ifID})
 	}
 	return res, nil
 }
@@ -815,19 +763,9 @@ func ParseKernelPolicies(output string) ([]PolicyEntry, error) {
 		if strings.TrimSpace(line) == "" {
 			continue
 		}
-		var segments [][]string
-		for _, seg := range strings.Split(line, `\`) {
-			if f := strings.Fields(seg); len(f) > 0 {
-				segments = append(segments, f)
-			}
-		}
-		if len(segments) < 2 || len(segments[0]) < 4 || segments[0][0] != "src" || segments[0][2] != "dst" {
+		head, _, fields, ok := splitXFRMLine(line)
+		if !ok {
 			return nil, unowned("The kernel reported a non-project XFRM forwarding policy.")
-		}
-		head := segments[0]
-		var fields []string
-		for _, seg := range segments[1:] {
-			fields = append(fields, seg...)
 		}
 		tmplIdx := -1
 		for i, tok := range fields {
@@ -879,39 +817,27 @@ func ParseKernelPolicies(output string) ([]PolicyEntry, error) {
 		if err != nil {
 			return nil, err
 		}
-		oSrc, err := netip.ParseAddr(oSrcStr)
-		if err != nil || !oSrc.Is4() {
-			return nil, errors.New("invalid template src")
-		}
-		oDst, err := netip.ParseAddr(oDstStr)
-		if err != nil || !oDst.Is4() {
-			return nil, errors.New("invalid template dst")
-		}
-		reqStr, err := tokenValue(tmpl, "reqid")
+		oSrc, err := parseIPv4Token(oSrcStr, "template src")
 		if err != nil {
 			return nil, err
 		}
-		reqID, err := positiveUint(reqStr, 10)
+		oDst, err := parseIPv4Token(oDstStr, "template dst")
 		if err != nil {
 			return nil, err
 		}
-		ifStr, err := tokenValue(fields, "if_id")
+		reqID, err := parseUintToken(tmpl, "reqid", 10)
 		if err != nil {
 			return nil, err
 		}
-		ifID, err := positiveUint(ifStr, 0)
+		ifID, err := parseUintToken(fields, "if_id", 0)
 		if err != nil {
 			return nil, err
 		}
 		res = append(res, PolicyEntry{
 			Policy: Policy{
-				Source:           srcCIDR,
-				Destination:      dstCIDR,
-				Direction:        dir,
-				OuterSource:      oSrc.String(),
-				OuterDestination: oDst.String(),
-				ReqID:            uint32(reqID),
-				IfID:             uint32(ifID),
+				Source: srcCIDR, Destination: dstCIDR, Direction: dir,
+				OuterSource: oSrc, OuterDestination: oDst,
+				ReqID: reqID, IfID: ifID,
 			},
 			SPI: spiPtr,
 		})
@@ -1009,7 +935,10 @@ func Inventory(h host.Runner, m *manifest.DeploymentManifest, pid int, attempts 
 		if err == nil {
 			return snap, nil
 		}
-		if _, ok := secureio.AsStop(err); ok {
+		if se, ok := secureio.AsStop(err); ok {
+			if se.Reason == "UNOWNED_SA" {
+				return nil, err
+			}
 			lastErr = err
 		} else {
 			lastErr = secureio.StopWithReason("SA_UNVERIFIED", "SA or policy fields could not be verified.")

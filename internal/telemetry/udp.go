@@ -175,9 +175,12 @@ type UDPReceipt struct {
 }
 
 // ProbeUDP sends bounded (1..4) authenticated UDP echo frames from localAddr to peerAddr.
-func ProbeUDP(key []byte, localAddr, peerAddr string, count int, timeout time.Duration) ([]UDPReceipt, error) {
+func ProbeUDP(ctx context.Context, key []byte, localAddr, peerAddr string, count int, timeout time.Duration) ([]UDPReceipt, error) {
 	if count < 1 || count > 4 || timeout < 100*time.Millisecond || timeout > 2*time.Second {
 		return nil, secureio.Stop("UDP test window exceeds its configured safety limits.")
+	}
+	if ctx == nil {
+		ctx = context.Background()
 	}
 	laddr, err := net.ResolveUDPAddr("udp4", localAddr)
 	if err != nil {
@@ -200,14 +203,23 @@ func ProbeUDP(key []byte, localAddr, peerAddr string, count int, timeout time.Du
 	receipts := make([]UDPReceipt, 0, count)
 	buf := make([]byte, FrameBytes+16)
 	for seq := 0; seq < count; seq++ {
+		if err := ctx.Err(); err != nil {
+			return receipts, err
+		}
 		tsMs := time.Now().UnixMilli()
 		pkt := BuildUDPFrame(key, "q", nonce, seq, tsMs)
 		exp := BuildUDPFrame(key, "r", nonce, seq, tsMs)
 		start := time.Now()
 		_, _ = conn.Write(pkt)
 		deadline := start.Add(timeout)
+		if ctxDeadline, ok := ctx.Deadline(); ok && ctxDeadline.Before(deadline) {
+			deadline = ctxDeadline
+		}
 		var rttPtr *float64
 		for time.Now().Before(deadline) {
+			if ctx.Err() != nil {
+				break
+			}
 			_ = conn.SetReadDeadline(deadline)
 			n, err := conn.Read(buf)
 			if err != nil {
@@ -229,7 +241,13 @@ func ProbeUDP(key []byte, localAddr, peerAddr string, count int, timeout time.Du
 			CompletedAt:   float64(time.Now().UnixNano()) / 1e9,
 		})
 		if wait := 125*time.Millisecond - time.Since(start); wait > 0 && seq+1 < count {
-			time.Sleep(wait)
+			t := time.NewTimer(wait)
+			select {
+			case <-ctx.Done():
+				t.Stop()
+				return receipts, ctx.Err()
+			case <-t.C:
+			}
 		}
 	}
 	return receipts, nil

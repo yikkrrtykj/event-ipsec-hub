@@ -1,11 +1,12 @@
 package resources
 
 import (
+	"cmp"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
-	"regexp"
-	"sort"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -26,88 +27,64 @@ type LinkSpec struct {
 	IfID uint32
 }
 
-func RouteSpecs(manifests []*manifest.DeploymentManifest) map[host.RouteKey]struct{} {
-	res := make(map[host.RouteKey]struct{})
+func forEachLink(manifests []*manifest.DeploymentManifest, fn func(manifest.Link)) {
 	for _, m := range manifests {
 		if m == nil {
 			continue
 		}
 		for _, l := range m.Links {
-			for _, cidr := range l.RemoteTS {
-				res[host.RouteKey{
-					Destination: cidr,
-					Kind:        "unicast",
-					Dev:         l.Name(),
-					Metric:      strconv.Itoa(l.RoutePriority),
-					Protocol:    manifest.RouteProtocol,
-					Table:       "254",
-				}] = struct{}{}
-				res[host.RouteKey{
-					Destination: cidr,
-					Kind:        "blackhole",
-					Dev:         "",
-					Metric:      strconv.Itoa(manifest.BlackholeMetric),
-					Protocol:    manifest.RouteProtocol,
-					Table:       "254",
-				}] = struct{}{}
-			}
+			fn(l)
 		}
 	}
+}
+
+func RouteSpecs(manifests []*manifest.DeploymentManifest) map[host.RouteKey]struct{} {
+	res := make(map[host.RouteKey]struct{})
+	forEachLink(manifests, func(l manifest.Link) {
+		for _, cidr := range l.RemoteTS {
+			res[host.RouteKey{
+				Destination: cidr, Kind: "unicast", Dev: l.Name(),
+				Metric: strconv.Itoa(l.RoutePriority), Protocol: manifest.RouteProtocol, Table: "254",
+			}] = struct{}{}
+			res[host.RouteKey{
+				Destination: cidr, Kind: "blackhole", Dev: "",
+				Metric: strconv.Itoa(manifest.BlackholeMetric), Protocol: manifest.RouteProtocol, Table: "254",
+			}] = struct{}{}
+		}
+	})
 	return res
 }
 
 func PolicyRuleSpecs(manifests []*manifest.DeploymentManifest) map[host.RuleKey]struct{} {
 	res := make(map[host.RuleKey]struct{})
-	for _, m := range manifests {
-		if m == nil {
-			continue
+	forEachLink(manifests, func(l manifest.Link) {
+		if l.RouteTable != nil {
+			res[host.RuleKey{
+				Priority: l.PolicyPriority, Source: l.Source + "/32", Table: strconv.Itoa(*l.RouteTable),
+			}] = struct{}{}
 		}
-		for _, l := range m.Links {
-			if l.RouteTable != nil {
-				res[host.RuleKey{
-					Priority: l.PolicyPriority,
-					Source:   l.Source + "/32",
-					Table:    strconv.Itoa(*l.RouteTable),
-				}] = struct{}{}
-			}
-		}
-	}
+	})
 	return res
 }
 
 func TableRouteSpecs(manifests []*manifest.DeploymentManifest) map[host.RouteKey]string {
 	res := make(map[host.RouteKey]string)
-	for _, m := range manifests {
-		if m == nil {
-			continue
+	forEachLink(manifests, func(l manifest.Link) {
+		if l.RouteTable != nil && l.Gateway != nil {
+			res[host.RouteKey{
+				Destination: "default", Kind: "unicast", Dev: l.WAN,
+				Metric: PolicyMetric, Protocol: manifest.RouteProtocol, Table: strconv.Itoa(*l.RouteTable),
+			}] = *l.Gateway
 		}
-		for _, l := range m.Links {
-			if l.RouteTable != nil && l.Gateway != nil {
-				k := host.RouteKey{
-					Destination: "default",
-					Kind:        "unicast",
-					Dev:         l.WAN,
-					Metric:      PolicyMetric,
-					Protocol:    manifest.RouteProtocol,
-					Table:       strconv.Itoa(*l.RouteTable),
-				}
-				res[k] = *l.Gateway
-			}
-		}
-	}
+	})
 	return res
 }
 
 func LinkSpecs(manifests []*manifest.DeploymentManifest) map[LinkSpec]struct{} {
 	res := make(map[LinkSpec]struct{})
-	for _, m := range manifests {
-		if m == nil {
-			continue
-		}
-		for _, l := range m.Links {
-			res[LinkSpec{Name: l.Name(), IfID: l.IfID}] = struct{}{}
-		}
-	}
+	forEachLink(manifests, func(l manifest.Link) {
+		res[LinkSpec{Name: l.Name(), IfID: l.IfID}] = struct{}{}
+	})
 	return res
 }
 
@@ -121,12 +98,7 @@ func NetworkScope(manifests []*manifest.DeploymentManifest) []string {
 			set[c] = struct{}{}
 		}
 	}
-	out := make([]string, 0, len(set))
-	for c := range set {
-		out = append(out, c)
-	}
-	sort.Strings(out)
-	return out
+	return slices.Sorted(maps.Keys(set))
 }
 
 type NetworkView struct {
@@ -150,9 +122,18 @@ type Manager struct {
 	PolicyRules map[host.RuleKey]struct{}
 	TableRoutes map[host.RouteKey]string
 	Links       map[LinkSpec]struct{}
+	linkNames   map[string]struct{}
+	linkIfIDs   map[uint32]struct{}
 }
 
 func NewManager(h host.Runner, token string, candidates []*manifest.DeploymentManifest) *Manager {
+	links := LinkSpecs(candidates)
+	linkNames := make(map[string]struct{}, len(links))
+	linkIfIDs := make(map[uint32]struct{}, len(links))
+	for ls := range links {
+		linkNames[ls.Name] = struct{}{}
+		linkIfIDs[ls.IfID] = struct{}{}
+	}
 	return &Manager{
 		Host:        h,
 		Token:       token,
@@ -161,7 +142,9 @@ func NewManager(h host.Runner, token string, candidates []*manifest.DeploymentMa
 		Routes:      RouteSpecs(candidates),
 		PolicyRules: PolicyRuleSpecs(candidates),
 		TableRoutes: TableRouteSpecs(candidates),
-		Links:       LinkSpecs(candidates),
+		Links:       links,
+		linkNames:   linkNames,
+		linkIfIDs:   linkIfIDs,
 	}
 }
 
@@ -189,11 +172,7 @@ func (m *Manager) PurgeRuntime() error {
 }
 
 func (m *Manager) LinkNames() map[string]struct{} {
-	out := make(map[string]struct{}, len(m.Links))
-	for ls := range m.Links {
-		out[ls.Name] = struct{}{}
-	}
-	return out
+	return maps.Clone(m.linkNames)
 }
 
 func (m *Manager) Network() (*NetworkView, error) {
@@ -214,10 +193,10 @@ func (m *Manager) Network() (*NetworkView, error) {
 			}
 			ownedLinks[name] = struct{}{}
 		} else {
-			for ls := range m.Links {
-				if name == ls.Name || (hasID && ifID == ls.IfID) {
-					return nil, secureio.Stop("An XFRM name or ID belongs to an unowned interface.")
-				}
+			_, dupName := m.linkNames[name]
+			_, dupID := m.linkIfIDs[ifID]
+			if dupName || (hasID && dupID) {
+				return nil, secureio.Stop("An XFRM name or ID belongs to an unowned interface.")
 			}
 		}
 	}
@@ -384,7 +363,7 @@ func (m *Manager) Guard(handshake *manifest.DeploymentManifest) error {
 }
 
 func (m *Manager) Load(target *manifest.DeploymentManifest, keys map[string][]byte) error {
-	if err := m.Host.AssertExclusiveIKE(m.LinkNames()); err != nil {
+	if err := m.Host.AssertExclusiveIKE(m.linkNames); err != nil {
 		return err
 	}
 	if err := secureio.MakeDirectory(m.RuntimeDir(), 0o700); err != nil {
@@ -402,19 +381,7 @@ func (m *Manager) Load(target *manifest.DeploymentManifest, keys map[string][]by
 
 type LoaderFunc func(target *manifest.DeploymentManifest, keys map[string][]byte) error
 
-func (m *Manager) Replace(target *manifest.DeploymentManifest, keys map[string][]byte, loader LoaderFunc, hold bool, handshake *manifest.DeploymentManifest) error {
-	if err := m.Guard(handshake); err != nil {
-		return err
-	}
-	if err := m.Host.AssertExclusiveIKE(m.LinkNames()); err != nil {
-		return err
-	}
-	view, err := m.Network()
-	if err != nil {
-		return err
-	}
-	single := []*manifest.DeploymentManifest{target}
-	desiredLinks := LinkSpecs(single)
+func (m *Manager) pruneStaleRouting(view *NetworkView, single []*manifest.DeploymentManifest, onlyUnicastMain bool) error {
 	desiredRoutes := RouteSpecs(single)
 	desiredTableRoutes := TableRouteSpecs(single)
 	desiredRules := PolicyRuleSpecs(single)
@@ -436,13 +403,36 @@ func (m *Manager) Replace(target *manifest.DeploymentManifest, keys map[string][
 		}
 	}
 	for _, rk := range sortedRoutes(view.OwnedRoutes) {
-		if _, isMain := m.Routes[rk]; isMain && rk.Kind == "unicast" {
+		if _, isMain := m.Routes[rk]; isMain && (!onlyUnicastMain || rk.Kind == "unicast") {
 			if _, keep := desiredRoutes[rk]; !keep {
 				if err := m.routeOp("del", rk); err != nil {
 					return err
 				}
 			}
 		}
+	}
+	return nil
+}
+
+func (m *Manager) Replace(target *manifest.DeploymentManifest, keys map[string][]byte, loader LoaderFunc, hold bool, handshake *manifest.DeploymentManifest) error {
+	if err := m.Guard(handshake); err != nil {
+		return err
+	}
+	if err := m.Host.AssertExclusiveIKE(m.linkNames); err != nil {
+		return err
+	}
+	view, err := m.Network()
+	if err != nil {
+		return err
+	}
+	single := []*manifest.DeploymentManifest{target}
+	desiredLinks := LinkSpecs(single)
+	desiredRoutes := RouteSpecs(single)
+	desiredTableRoutes := TableRouteSpecs(single)
+	desiredRules := PolicyRuleSpecs(single)
+
+	if err := m.pruneStaleRouting(view, single, true); err != nil {
+		return err
 	}
 	for _, row := range view.Links {
 		name, _ := row["ifname"].(string)
@@ -529,35 +519,8 @@ func (m *Manager) Finish(target *manifest.DeploymentManifest) error {
 	if err != nil {
 		return err
 	}
-	single := []*manifest.DeploymentManifest{target}
-	desiredRoutes := RouteSpecs(single)
-	desiredTableRoutes := TableRouteSpecs(single)
-	desiredRules := PolicyRuleSpecs(single)
-
-	for _, rk := range sortedRules(cur.OwnedRules) {
-		if _, keep := desiredRules[rk]; !keep {
-			if err := m.policyRuleOp("del", rk); err != nil {
-				return err
-			}
-		}
-	}
-	for _, tk := range sortedRoutes(cur.OwnedRoutes) {
-		if gw, isTbl := m.TableRoutes[tk]; isTbl {
-			if _, keep := desiredTableRoutes[tk]; !keep {
-				if err := m.tableRouteOp("del", tk, gw); err != nil {
-					return err
-				}
-			}
-		}
-	}
-	for _, rk := range sortedRoutes(cur.OwnedRoutes) {
-		if _, isMain := m.Routes[rk]; isMain {
-			if _, keep := desiredRoutes[rk]; !keep {
-				if err := m.routeOp("del", rk); err != nil {
-					return err
-				}
-			}
-		}
+	if err := m.pruneStaleRouting(cur, []*manifest.DeploymentManifest{target}, false); err != nil {
+		return err
 	}
 	return m.ApplyNFT(target, false)
 }
@@ -595,8 +558,8 @@ func (m *Manager) Verify(expected *manifest.DeploymentManifest, baseline map[str
 		expRoutes[tk] = struct{}{}
 	}
 	expRules := PolicyRuleSpecs(single)
-	if !sameSet(view.OwnedLinks, wantedLinks) || !sameSet(upLinks, wantedLinks) ||
-		!sameRouteSet(view.OwnedRoutes, expRoutes) || !sameRuleSet(view.OwnedRules, expRules) {
+	if !maps.Equal(view.OwnedLinks, wantedLinks) || !maps.Equal(upLinks, wantedLinks) ||
+		!maps.Equal(view.OwnedRoutes, expRoutes) || !maps.Equal(view.OwnedRules, expRules) {
 		return "", secureio.ObservationStop("Observed XFRM interfaces or exact routes differ from the manifest.", "ROUTING", "")
 	}
 	hasTable := len(view.OwnedNFT) > 0
@@ -612,7 +575,7 @@ func (m *Manager) Verify(expected *manifest.DeploymentManifest, baseline map[str
 	for k := range conns {
 		connNames[k] = struct{}{}
 	}
-	if !sameSet(connNames, wantedLinks) {
+	if !maps.Equal(connNames, wantedLinks) {
 		return "", secureio.ObservationStop("The daemon did not report exactly the intended VICI connections.", "VICI", "")
 	}
 
@@ -646,31 +609,28 @@ func (m *Manager) Verify(expected *manifest.DeploymentManifest, baseline map[str
 	if expected != nil {
 		for _, l := range expected.Links {
 			rows := conns[l.Name()]
-			listing := strings.Join(rows, "\n")
-			if !containsLine(rows, "  local:  "+l.Source) || !containsLine(rows, "  remote: "+l.Peer) {
+			if !slices.Contains(rows, "  local:  "+l.Source) || !slices.Contains(rows, "  remote: "+l.Peer) {
 				return "", secureio.Stop("The loaded VICI peer addresses or CHILD differ from the manifest.")
 			}
 			specs := l.ChildSpecs()
 			for _, sp := range specs {
-				re := regexp.MustCompile(`(?m)^  ` + regexp.QuoteMeta(sp.Name) + `: TUNNEL\b`)
-				if !re.MatchString(listing) {
+				if !hasVICIChildHeader(rows, sp.Name) {
 					return "", secureio.Stop("The loaded VICI peer addresses or CHILD differ from the manifest.")
 				}
 			}
 			for _, dir := range []struct {
-				label string
-				get   func(manifest.ChildSpec) []string
+				prefix string
+				get    func(manifest.ChildSpec) []string
 			}{
-				{"local", func(sp manifest.ChildSpec) []string { return sp.LocalTS }},
-				{"remote", func(sp manifest.ChildSpec) []string { return sp.RemoteTS }},
+				{"    local:", func(sp manifest.ChildSpec) []string { return sp.LocalTS }},
+				{"    remote:", func(sp manifest.ChildSpec) []string { return sp.RemoteTS }},
 			} {
-				re := regexp.MustCompile(`(?m)^    ` + dir.label + `:\s+(.+)$`)
-				matches := re.FindAllStringSubmatch(listing, -1)
+				matches := extractSelectorMatches(rows, dir.prefix)
 				if len(matches) != len(specs) {
 					return "", secureio.Stop("The loaded VICI selectors differ from the authorized CIDRs.")
 				}
-				for idx, mRow := range matches {
-					if !sameStringSliceSet(strings.Fields(mRow[1]), dir.get(specs[idx])) {
+				for idx, toks := range matches {
+					if !sameStringSliceSet(toks, dir.get(specs[idx])) {
 						return "", secureio.Stop("The loaded VICI selectors differ from the authorized CIDRs.")
 					}
 				}
@@ -735,18 +695,18 @@ func (m *Manager) Verify(expected *manifest.DeploymentManifest, baseline map[str
 		}
 	}
 
-	curBase, err := m.Baseline()
+	curBase, err := m.Host.Baseline(view.Rules, view.Routes, view.Links, view.ForeignNFT, view.OwnedRoutes, view.OwnedLinks, view.OwnedRules)
 	if err != nil {
 		return "", err
 	}
-	if !equalStringMap(curBase, baseline) {
+	if !maps.Equal(curBase, baseline) {
 		var changed []string
 		for k, v := range curBase {
 			if baseline[k] != v {
 				changed = append(changed, k)
 			}
 		}
-		sort.Strings(changed)
+		slices.Sort(changed)
 		return "", secureio.Stop("A protected non-project host baseline changed (" + strings.Join(changed, ", ") + ").")
 	}
 	if hasTable {
@@ -755,13 +715,32 @@ func (m *Manager) Verify(expected *manifest.DeploymentManifest, baseline map[str
 	return "", nil
 }
 
-func containsLine(rows []string, want string) bool {
+func hasVICIChildHeader(rows []string, childName string) bool {
+	prefix := "  " + childName + ": TUNNEL"
 	for _, r := range rows {
-		if r == want {
-			return true
+		if rest, ok := strings.CutPrefix(r, prefix); ok {
+			if rest == "" {
+				return true
+			}
+			c := rest[0]
+			if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_') {
+				return true
+			}
 		}
 	}
 	return false
+}
+
+func extractSelectorMatches(rows []string, prefix string) [][]string {
+	var out [][]string
+	for _, r := range rows {
+		if rest, ok := strings.CutPrefix(r, prefix); ok && len(rest) > 0 && (rest[0] == ' ' || rest[0] == '\t') {
+			if f := strings.Fields(rest); len(f) > 0 {
+				out = append(out, f)
+			}
+		}
+	}
+	return out
 }
 
 func sameStringSliceSet(a, b []string) bool {
@@ -780,74 +759,41 @@ func sameStringSliceSet(a, b []string) bool {
 	return len(m) == len(b)
 }
 
-func sameSet[T comparable](a, b map[T]struct{}) bool {
-	if len(a) != len(b) {
-		return false
-	}
-	for k := range a {
-		if _, ok := b[k]; !ok {
-			return false
-		}
-	}
-	return true
-}
-
-func sameRouteSet(a, b map[host.RouteKey]struct{}) bool { return sameSet(a, b) }
-func sameRuleSet(a, b map[host.RuleKey]struct{}) bool   { return sameSet(a, b) }
-
-func equalStringMap(a, b map[string]string) bool {
-	if len(a) != len(b) {
-		return false
-	}
-	for k, v := range a {
-		if bv, ok := b[k]; !ok || bv != v {
-			return false
-		}
-	}
-	return true
+func cmpRouteKey(a, b host.RouteKey) int {
+	return cmp.Or(
+		cmp.Compare(a.Table, b.Table),
+		cmp.Compare(a.Destination, b.Destination),
+		cmp.Compare(a.Kind, b.Kind),
+		cmp.Compare(a.Dev, b.Dev),
+		cmp.Compare(a.Metric, b.Metric),
+		cmp.Compare(a.Protocol, b.Protocol),
+	)
 }
 
 func sortedRoutes(m map[host.RouteKey]struct{}) []host.RouteKey {
-	out := make([]host.RouteKey, 0, len(m))
-	for k := range m {
-		out = append(out, k)
-	}
-	sort.Slice(out, func(i, j int) bool {
-		return fmt.Sprint(out[i]) < fmt.Sprint(out[j])
-	})
+	out := slices.Collect(maps.Keys(m))
+	slices.SortFunc(out, cmpRouteKey)
 	return out
 }
 
 func sortedTableKeys(m map[host.RouteKey]string) []host.RouteKey {
-	out := make([]host.RouteKey, 0, len(m))
-	for k := range m {
-		out = append(out, k)
-	}
-	sort.Slice(out, func(i, j int) bool {
-		return fmt.Sprint(out[i]) < fmt.Sprint(out[j])
-	})
+	out := slices.Collect(maps.Keys(m))
+	slices.SortFunc(out, cmpRouteKey)
 	return out
 }
 
 func sortedRules(m map[host.RuleKey]struct{}) []host.RuleKey {
-	out := make([]host.RuleKey, 0, len(m))
-	for k := range m {
-		out = append(out, k)
-	}
-	sort.Slice(out, func(i, j int) bool {
-		if out[i].Priority != out[j].Priority {
-			return out[i].Priority < out[j].Priority
-		}
-		return out[i].Source < out[j].Source
+	out := slices.Collect(maps.Keys(m))
+	slices.SortFunc(out, func(a, b host.RuleKey) int {
+		return cmp.Or(cmp.Compare(a.Priority, b.Priority), cmp.Compare(a.Source, b.Source), cmp.Compare(a.Table, b.Table))
 	})
 	return out
 }
 
 func sortedLinks(m map[LinkSpec]struct{}) []LinkSpec {
-	out := make([]LinkSpec, 0, len(m))
-	for k := range m {
-		out = append(out, k)
-	}
-	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
+	out := slices.Collect(maps.Keys(m))
+	slices.SortFunc(out, func(a, b LinkSpec) int {
+		return cmp.Or(cmp.Compare(a.Name, b.Name), cmp.Compare(a.IfID, b.IfID))
+	})
 	return out
 }

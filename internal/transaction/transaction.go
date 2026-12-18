@@ -6,10 +6,11 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
 	"regexp"
-	"sort"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -64,22 +65,33 @@ func keyDigests(keys map[string][]byte) map[string]string {
 	return out
 }
 
-func decodeRecord[T any](path string) (*T, error) {
-	raw, err := secureio.ReadRecord(path)
-	if err != nil || raw == nil {
-		return nil, err
+func decodeJSONValue[T any](raw any, errMsg string) (*T, error) {
+	if raw == nil {
+		return nil, nil
 	}
 	b, err := json.Marshal(raw)
 	if err != nil {
-		return nil, secureio.Stop("A persisted state record is unreadable.")
+		return nil, secureio.Stop(errMsg)
 	}
 	var out T
 	dec := json.NewDecoder(bytes.NewReader(b))
 	dec.UseNumber()
 	if err := dec.Decode(&out); err != nil {
-		return nil, secureio.Stop("A persisted state record is unreadable.")
+		return nil, secureio.Stop(errMsg)
 	}
 	return &out, nil
+}
+
+func decodeRecord[T any](path string) (*T, error) {
+	raw, err := secureio.ReadRecord(path)
+	if err != nil || raw == nil {
+		return nil, err
+	}
+	return decodeJSONValue[T](raw, "A persisted state record is unreadable.")
+}
+
+func decodeAs[T any](v any) (*T, error) {
+	return decodeJSONValue[T](v, "A persisted journal entry is unreadable.")
 }
 
 func ReadActiveRecord() (*live.ActiveRecord, error) {
@@ -113,40 +125,31 @@ func InstalledRecord() (*installer.Record, error) {
 	if err != nil {
 		return nil, err
 	}
-	if !equalStrMap(rec.VendorPlugins, vp) {
+	if !maps.Equal(rec.VendorPlugins, vp) {
 		return nil, secureio.Stop("Distribution strongSwan plugin configuration changed.")
 	}
 	return rec, nil
 }
 
-func keysFor(active *live.ActiveRecord) (map[string][]byte, error) {
+func keysFor(active *live.ActiveRecord, parsed *profile.Profile) (map[string][]byte, *profile.Profile, error) {
 	if active == nil {
-		return map[string][]byte{}, nil
+		return map[string][]byte{}, parsed, nil
 	}
-	p, err := profile.ValidateRaw(active.Profile)
-	if err != nil {
-		return nil, secureio.Stop("The persisted active profile is invalid.")
-	}
-	keys, err := secureio.ReadKeys(p)
-	if err != nil {
-		return nil, err
-	}
-	if !equalStrMap(active.Keys, keyDigests(keys)) {
-		return nil, secureio.Stop("A referenced key no longer matches its recorded snapshot.")
-	}
-	return keys, nil
-}
-
-func equalStrMap(a, b map[string]string) bool {
-	if len(a) != len(b) {
-		return false
-	}
-	for k, v := range a {
-		if bv, ok := b[k]; !ok || bv != v {
-			return false
+	var err error
+	if parsed == nil {
+		parsed, err = profile.ValidateRaw(active.Profile)
+		if err != nil {
+			return nil, nil, secureio.Stop("The persisted active profile is invalid.")
 		}
 	}
-	return true
+	keys, err := secureio.ReadKeys(parsed)
+	if err != nil {
+		return nil, parsed, err
+	}
+	if !maps.Equal(active.Keys, keyDigests(keys)) {
+		return nil, parsed, secureio.Stop("A referenced key no longer matches its recorded snapshot.")
+	}
+	return keys, parsed, nil
 }
 
 func readBackup(id string) (map[string]any, error) {
@@ -254,10 +257,67 @@ func (d *Deployment) setPhase(phase string) error {
 }
 
 func (d *Deployment) addStep(label, result string) {
-	steps, _ := d.record["steps"].([]map[string]any)
-	steps = append(steps, map[string]any{"time": nowISO(), "label": label, "result": result})
-	d.record["steps"] = steps
+	var steps []any
+	switch s := d.record["steps"].(type) {
+	case []map[string]any:
+		steps = make([]any, len(s), len(s)+1)
+		for i, item := range s {
+			steps[i] = item
+		}
+	case []any:
+		steps = s
+	}
+	d.record["steps"] = append(steps, map[string]any{"time": nowISO(), "label": label, "result": result})
 	_ = secureio.WriteRecord(JournalPath, d.record)
+}
+
+func stopDetail(err error, fallback string) string {
+	if se, ok := secureio.AsStop(err); ok {
+		return se.Detail
+	}
+	return fallback
+}
+
+func (d *Deployment) runTx(action string, before, target *live.ActiveRecord, inst *installer.Record, baseline map[string]string, maintenance bool, prepare func(), body func() error) error {
+	if err := d.begin(action, before, target, inst, baseline); err != nil {
+		return err
+	}
+	defer d.Host.SetStepHook(nil)
+	runErr := func() error {
+		if prepare != nil {
+			prepare()
+		}
+		if err := d.setPhase("STAGED"); err != nil {
+			return err
+		}
+		if err := d.setPhase("APPLYING"); err != nil {
+			return err
+		}
+		if err := body(); err != nil {
+			return err
+		}
+		if err := d.setPhase("VERIFIED"); err != nil {
+			return err
+		}
+		return d.setPhase("COMMITTED")
+	}()
+	if runErr != nil {
+		fallback := "protected host state operation"
+		if action == "install" {
+			fallback = "protected install state operation"
+		}
+		reason := stopDetail(runErr, fallback)
+		d.record["failure"] = reason
+		_ = d.setPhase("FAILED")
+		if recErr := d.recover(maintenance); recErr != nil {
+			return recErr
+		}
+		if action == "install" {
+			return secureio.Stop(fmt.Sprintf("Install failed and protected state was restored. %s Journal %v.", reason, d.record["id"]))
+		}
+		return secureio.Stop(fmt.Sprintf("%s failed; pre-state restored. %s Journal %v.", action, reason, d.record["id"]))
+	}
+	return nil
 }
 
 func (d *Deployment) begin(action string, active, target *live.ActiveRecord, inst *installer.Record, baseline map[string]string) error {
@@ -300,33 +360,13 @@ func (d *Deployment) begin(action string, active, target *live.ActiveRecord, ins
 	return nil
 }
 
-func decodeAs[T any](v any) (*T, error) {
-	if v == nil {
-		return nil, nil
-	}
-	b, err := json.Marshal(v)
-	if err != nil {
-		return nil, err
-	}
-	var out T
-	dec := json.NewDecoder(bytes.NewReader(b))
-	dec.UseNumber()
-	if err := dec.Decode(&out); err != nil {
-		return nil, err
-	}
-	return &out, nil
-}
-
 func (d *Deployment) recover(maintenance bool) error {
 	_ = d.setPhase("RESTORING")
 	d.Host.SetStepHook(d.addStep)
 	defer d.Host.SetStepHook(nil)
 
 	failManual := func(err error) error {
-		reason := "protected recovery state operation"
-		if se, ok := secureio.AsStop(err); ok {
-			reason = se.Detail
-		}
+		reason := stopDetail(err, "protected recovery state operation")
 		d.record["recovery_failure"] = reason
 		_ = d.setPhase("STOP_FOR_MANUAL")
 		return secureio.Stop(fmt.Sprintf("STOP_FOR_MANUAL: recovery could not be proven for %v. %s", d.record["id"], reason))
@@ -354,7 +394,7 @@ func (d *Deployment) recover(maintenance bool) error {
 		}
 		mgr := resources.NewManager(d.Host, inst.Token, nil)
 		curBase, err := mgr.Baseline()
-		if err != nil || !equalStrMap(curBase, baseMap) {
+		if err != nil || !maps.Equal(curBase, baseMap) {
 			return failManual(secureio.Stop("The install baseline differs after attempted restoration."))
 		}
 		d.record["protected_baseline_unchanged"] = true
@@ -366,7 +406,7 @@ func (d *Deployment) recover(maintenance bool) error {
 			return failManual(err)
 		}
 		audit, err := d.Host.Command("Package audit", []string{"dpkg", "--audit"}, nil, nil, 30*time.Second, false)
-		if err != nil || strings.TrimSpace(audit) != "" || !equalPkgMap(inst.BeforePackageState, pkgAfter) {
+		if err != nil || strings.TrimSpace(audit) != "" || !maps.Equal(inst.BeforePackageState, pkgAfter) {
 			return failManual(secureio.Stop("The original dpkg state was not restored or could not be proven."))
 		}
 		var ret *installer.Record
@@ -376,70 +416,112 @@ func (d *Deployment) recover(maintenance bool) error {
 		if err := installer.VerifyInstallSource(d.Host, ret, pkgAfter); err != nil {
 			return failManual(err)
 		}
-	} else if liveMaint, _ := d.record["live_maintenance"].(bool); liveMaint {
-		if !maintenance {
-			return failManual(secureio.Stop("Active deployment recovery needs an explicit maintenance rollback; business recovery is unverified."))
-		}
-		if err := d.recoverLive(before, target, inst, baseMap); err != nil {
-			return failManual(err)
-		}
+		return d.setPhase("RESTORED")
+	}
+
+	liveMaint, _ := d.record["live_maintenance"].(bool)
+	if liveMaint && !maintenance {
+		return failManual(secureio.Stop("Active deployment recovery needs an explicit maintenance rollback; business recovery is unverified."))
+	}
+	if err := d.recoverConfigured(before, target, inst, baseMap, action == "uninstall", liveMaint); err != nil {
+		return failManual(err)
+	}
+	if liveMaint {
 		return d.setPhase("CONFIGURATION_RESTORED")
-	} else {
-		oldM, _, err := live.ManifestFromActive(before)
-		if err != nil {
-			return failManual(err)
-		}
-		reqM, _, err := live.ManifestFromActive(target)
-		if err != nil {
-			return failManual(err)
-		}
-		mgr := resources.NewManager(d.Host, inst.Token, []*manifest.DeploymentManifest{oldM, reqM})
-		if action == "uninstall" {
-			if err := installer.Activate(d.Host, inst); err != nil {
-				return failManual(err)
-			}
-		}
-		if err := d.Host.AssertExclusiveIKE(mgr.LinkNames()); err != nil {
-			return failManual(err)
-		}
-		curBase, err := mgr.Preflight(oldM)
-		if err != nil || !equalStrMap(curBase, baseMap) {
-			return failManual(secureio.Stop("The protected host baseline changed; keep the transition guards."))
-		}
-		keys, err := keysFor(before)
-		if err != nil {
-			return failManual(err)
-		}
-		if err := mgr.Replace(oldM, keys, nil, false, nil); err != nil {
-			return failManual(err)
-		}
-		obsNFT, err := mgr.Verify(oldM, baseMap, "", nil)
-		if err != nil {
-			return failManual(err)
-		}
-		if before != nil {
-			before.NFTSHA256 = obsNFT
-		}
-		if err := secureio.WriteRecord(ActivePath, before); err != nil {
-			return failManual(err)
-		}
-		if err := secureio.WriteRecord(InstalledPath, inst); err != nil {
-			return failManual(err)
-		}
 	}
 	return d.setPhase("RESTORED")
 }
 
-func equalPkgMap(a, b map[string]host.PackageInfo) bool {
-	if len(a) != len(b) {
-		return false
+func (d *Deployment) recoverConfigured(before, target *live.ActiveRecord, inst *installer.Record, baseline map[string]string, reactivate, liveMaint bool) error {
+	origM, origProf, err := live.ManifestFromActive(before)
+	if err != nil {
+		return err
 	}
-	for k, v := range a {
-		if bv, ok := b[k]; !ok || bv != v {
-			return false
+	reqM, _, err := live.ManifestFromActive(target)
+	if err != nil {
+		return err
+	}
+	mgr := resources.NewManager(d.Host, inst.Token, []*manifest.DeploymentManifest{origM, reqM})
+	if reactivate {
+		if err := installer.Activate(d.Host, inst); err != nil {
+			return err
 		}
 	}
-	return true
+	var pid int
+	if liveMaint {
+		pid, err = d.Host.AssertDaemon(mgr.LinkNames())
+	} else {
+		err = d.Host.AssertExclusiveIKE(mgr.LinkNames())
+	}
+	if err != nil {
+		return err
+	}
+	curBase, err := mgr.Preflight(origM)
+	if err != nil || !maps.Equal(curBase, baseline) {
+		if liveMaint {
+			return secureio.Stop("The protected baseline changed during the maintenance transaction.")
+		}
+		return secureio.Stop("The protected host baseline changed; keep the transition guards.")
+	}
+	var matchedModel *manifest.DeploymentManifest
+	var liveSnap *sa.Snapshot
+	if liveMaint {
+		for _, cand := range []*manifest.DeploymentManifest{origM, reqM} {
+			if snap, ierr := sa.Inventory(d.Host, cand, pid, 4, 200*time.Millisecond); ierr == nil {
+				matchedModel, liveSnap = cand, snap
+				break
+			}
+		}
+		if liveSnap == nil {
+			return secureio.Stop("Current SAs cannot be attributed to either journaled manifest.")
+		}
+	}
+	keys, _, err := keysFor(before, origProf)
+	if err != nil {
+		return err
+	}
+	var obsNFT string
+	if liveMaint {
+		obsNFT, err = d.replaceLive(mgr, matchedModel, origM, keys, pid, liveSnap, baseline)
+	} else if err = mgr.Replace(origM, keys, nil, false, nil); err == nil {
+		obsNFT, err = mgr.Verify(origM, baseline, "", nil)
+	}
+	if err != nil {
+		return err
+	}
+	if before != nil {
+		before.NFTSHA256 = obsNFT
+		if liveMaint {
+			before.HostBaseline = baseline
+		}
+	}
+	if err := secureio.WriteRecord(ActivePath, before); err != nil {
+		return err
+	}
+	if err := secureio.WriteRecord(InstalledPath, inst); err != nil {
+		return err
+	}
+	if liveMaint {
+		_ = rememberSites(inst, before, stringSliceFromAny(d.record["live_sites"]))
+		d.record["configuration_restored"] = true
+		d.record["data_path_restored"] = map[string]any{"status": "SKIP", "reason_code": "NO_PROBE"}
+	}
+	return nil
+}
+
+func stringSliceFromAny(v any) []string {
+	switch tv := v.(type) {
+	case []string:
+		return tv
+	case []any:
+		out := make([]string, 0, len(tv))
+		for _, item := range tv {
+			out = append(out, fmt.Sprint(item))
+		}
+		return out
+	default:
+		return nil
+	}
 }
 
 func (d *Deployment) install(confirmed bool) (map[string]any, error) {
@@ -466,7 +548,7 @@ func (d *Deployment) install(confirmed bool) (map[string]any, error) {
 		if err := live.VerifyInitiateConfig(sess, m); err != nil {
 			return nil, err
 		}
-		if _, err := keysFor(active); err != nil {
+		if _, _, err := keysFor(active, nil); err != nil {
 			return nil, err
 		}
 		return map[string]any{"status": "PASS", "detail": "NOOP: owned strongSwan installation is present."}, nil
@@ -549,18 +631,7 @@ func (d *Deployment) install(confirmed bool) (map[string]any, error) {
 			_ = secureio.WriteRecord(RetainedPath, map[string]any{"uninstall_id": *retFrom})
 		}
 	}
-	if err := d.begin("install", nil, nil, inst, baseline); err != nil {
-		return nil, err
-	}
-	defer d.Host.SetStepHook(nil)
-
-	runErr := func() error {
-		if err := d.setPhase("STAGED"); err != nil {
-			return err
-		}
-		if err := d.setPhase("APPLYING"); err != nil {
-			return err
-		}
+	if err := d.runTx("install", nil, nil, inst, baseline, false, nil, func() error {
 		if retInst == nil {
 			if err := installer.InstallPackages(d.Host, inst); err != nil {
 				return err
@@ -590,33 +661,17 @@ func (d *Deployment) install(confirmed bool) (map[string]any, error) {
 		inst.VendorPlugins = vp
 		if retInst != nil {
 			curPkgs, err := d.Host.PackageState()
-			if err != nil || !equalPkgMap(curPkgs, beforePkgs) {
+			if err != nil || !maps.Equal(curPkgs, beforePkgs) {
 				return secureio.Stop("Reinstallation changed the dpkg inventory.")
 			}
 		}
 		afterBase, err := resources.NewManager(d.Host, inst.Token, nil).Baseline()
-		if err != nil || !equalStrMap(afterBase, baseline) {
+		if err != nil || !maps.Equal(afterBase, baseline) {
 			return secureio.Stop("Installation changed a protected host baseline.")
 		}
-		if err := d.setPhase("VERIFIED"); err != nil {
-			return err
-		}
-		if err := secureio.WriteRecord(InstalledPath, inst); err != nil {
-			return err
-		}
-		return d.setPhase("COMMITTED")
-	}()
-	if runErr != nil {
-		reason := "protected install state operation"
-		if se, ok := secureio.AsStop(runErr); ok {
-			reason = se.Detail
-		}
-		d.record["failure"] = reason
-		_ = d.setPhase("FAILED")
-		if recErr := d.recover(false); recErr != nil {
-			return nil, recErr
-		}
-		return nil, secureio.Stop(fmt.Sprintf("Install failed and protected state was restored. %s Journal %v.", reason, d.record["id"]))
+		return secureio.WriteRecord(InstalledPath, inst)
+	}); err != nil {
+		return nil, err
 	}
 	detail := "Installed the owned Ubuntu strongSwan service."
 	if retInst != nil {
@@ -641,21 +696,19 @@ func (d *Deployment) change(action string, prof *profile.Profile, identifier str
 	if err != nil {
 		return nil, err
 	}
-	beforeM, _, err := live.ManifestFromActive(active)
+	beforeM, beforeProf, err := live.ManifestFromActive(active)
 	if err != nil {
 		return nil, err
 	}
 	var targetM *manifest.DeploymentManifest
 	var requested *live.ActiveRecord
+	var reqProf *profile.Profile
 	var backupState map[string]any
 
 	switch action {
 	case "apply":
 		backupState = manifest.ExternalBackup(prof)
-		targetM, err = manifest.BuildManifest(prof)
-		if err != nil {
-			return nil, err
-		}
+		targetM = manifest.BuildManifest(prof)
 		if beforeM != nil && targetM.EventID != beforeM.EventID {
 			return nil, secureio.Stop("An existing active profile cannot be silently switched.")
 		}
@@ -672,7 +725,6 @@ func (d *Deployment) change(action string, prof *profile.Profile, identifier str
 		if err != nil {
 			return nil, err
 		}
-		var reqProf *profile.Profile
 		targetM, reqProf, err = live.ManifestFromActive(requested)
 		if err != nil {
 			return nil, err
@@ -686,12 +738,7 @@ func (d *Deployment) change(action string, prof *profile.Profile, identifier str
 	}
 
 	mgr := resources.NewManager(d.Host, inst.Token, []*manifest.DeploymentManifest{beforeM, targetM})
-	ownedNames := make(map[string]struct{})
-	if beforeM != nil {
-		for _, l := range beforeM.Links {
-			ownedNames[l.Name()] = struct{}{}
-		}
-	}
+	ownedNames := live.LinkNames(beforeM)
 	pid, err := d.Host.AssertDaemon(ownedNames)
 	if err != nil {
 		return nil, err
@@ -739,7 +786,7 @@ func (d *Deployment) change(action string, prof *profile.Profile, identifier str
 		return res, nil
 	}
 
-	if _, err := keysFor(active); err != nil {
+	if _, _, err := keysFor(active, beforeProf); err != nil {
 		return nil, err
 	}
 	var keys map[string][]byte
@@ -752,14 +799,14 @@ func (d *Deployment) change(action string, prof *profile.Profile, identifier str
 		if active != nil {
 			ab, _ := manifest.CanonicalJSON(active.Profile)
 			pb, _ := manifest.CanonicalJSON(prof.Raw)
-			if string(ab) == string(pb) && equalStrMap(active.Keys, requested.Keys) {
+			if string(ab) == string(pb) && maps.Equal(active.Keys, requested.Keys) {
 				delete(res, "maintenance")
 				res["detail"] = "NOOP: the active profile and live resources match."
 				return res, nil
 			}
 		}
 	} else {
-		keys, err = keysFor(requested)
+		keys, _, err = keysFor(requested, reqProf)
 		if err != nil {
 			return nil, err
 		}
@@ -773,12 +820,7 @@ func (d *Deployment) change(action string, prof *profile.Profile, identifier str
 		}
 	}
 
-	if err := d.begin(action, active, requested, inst, baseline); err != nil {
-		return nil, err
-	}
-	defer d.Host.SetStepHook(nil)
-
-	runErr := func() error {
+	if err := d.runTx(action, active, requested, inst, baseline, maintenance, func() {
 		if len(liveSnap.IKES) > 0 && beforeM != nil {
 			d.record["live_maintenance"] = true
 			var liveSites []string
@@ -789,19 +831,11 @@ func (d *Deployment) change(action string, prof *profile.Profile, identifier str
 			}
 			d.record["live_sites"] = liveSites
 		}
-		if err := d.setPhase("STAGED"); err != nil {
-			return err
-		}
-		if err := d.setPhase("APPLYING"); err != nil {
-			return err
-		}
+	}, func() error {
 		var obsNFT string
 		if len(liveSnap.IKES) > 0 {
 			obsNFT, err = d.replaceLive(mgr, beforeM, targetM, keys, pid, liveSnap, baseline)
-		} else {
-			if err := mgr.Replace(targetM, keys, nil, false, nil); err != nil {
-				return err
-			}
+		} else if err = mgr.Replace(targetM, keys, nil, false, nil); err == nil {
 			obsNFT, err = mgr.Verify(targetM, baseline, "", nil)
 		}
 		if err != nil {
@@ -821,7 +855,7 @@ func (d *Deployment) change(action string, prof *profile.Profile, identifier str
 				}
 			}
 			afterBase, err := mgr.Baseline()
-			if err != nil || !equalStrMap(afterBase, baseline) {
+			if err != nil || !maps.Equal(afterBase, baseline) {
 				return secureio.Stop("Uninstall changed a protected host baseline.")
 			}
 			if err := secureio.WriteRecord(RetainedPath, map[string]any{"uninstall_id": d.record["id"]}); err != nil {
@@ -836,40 +870,27 @@ func (d *Deployment) change(action string, prof *profile.Profile, identifier str
 			if len(liveSnap.IKES) > 0 {
 				_ = secureio.WriteRecord(ReconnectPath, nil)
 			}
-		} else {
-			if err := secureio.WriteRecord(ActivePath, requested); err != nil {
-				return err
-			}
-			if len(liveSnap.IKES) > 0 && targetM != nil {
-				liveSet := make(map[string]bool)
-				for _, s := range stringSliceFromAny(d.record["live_sites"]) {
-					liveSet[s] = true
-				}
-				var keep []string
-				for _, l := range targetM.Links {
-					if liveSet[l.SiteID] {
-						keep = append(keep, l.SiteID)
-					}
-				}
-				_ = rememberSites(inst, requested, keep)
-			}
+			return nil
 		}
-		if err := d.setPhase("VERIFIED"); err != nil {
+		if err := secureio.WriteRecord(ActivePath, requested); err != nil {
 			return err
 		}
-		return d.setPhase("COMMITTED")
-	}()
-	if runErr != nil {
-		reason := "protected host state operation"
-		if se, ok := secureio.AsStop(runErr); ok {
-			reason = se.Detail
+		if len(liveSnap.IKES) > 0 && targetM != nil {
+			liveSet := make(map[string]bool)
+			for _, s := range stringSliceFromAny(d.record["live_sites"]) {
+				liveSet[s] = true
+			}
+			var keep []string
+			for _, l := range targetM.Links {
+				if liveSet[l.SiteID] {
+					keep = append(keep, l.SiteID)
+				}
+			}
+			_ = rememberSites(inst, requested, keep)
 		}
-		d.record["failure"] = reason
-		_ = d.setPhase("FAILED")
-		if recErr := d.recover(maintenance); recErr != nil {
-			return nil, recErr
-		}
-		return nil, secureio.Stop(fmt.Sprintf("%s failed; pre-state restored. %s Journal %v.", action, reason, d.record["id"]))
+		return nil
+	}); err != nil {
+		return nil, err
 	}
 	if action == "rollback" {
 		res["configuration_restored"] = true
@@ -933,80 +954,6 @@ func (d *Deployment) replaceLive(mgr *resources.Manager, before, target *manifes
 	return mgr.Verify(target, baseline, "", snapLive)
 }
 
-func (d *Deployment) recoverLive(before, target *live.ActiveRecord, inst *installer.Record, baseline map[string]string) error {
-	origM, _, err := live.ManifestFromActive(before)
-	if err != nil {
-		return err
-	}
-	reqM, _, err := live.ManifestFromActive(target)
-	if err != nil {
-		return err
-	}
-	mgr := resources.NewManager(d.Host, inst.Token, []*manifest.DeploymentManifest{origM, reqM})
-	if d.record["action"] == "uninstall" {
-		if err := installer.Activate(d.Host, inst); err != nil {
-			return err
-		}
-	}
-	pid, err := d.Host.AssertDaemon(mgr.LinkNames())
-	if err != nil {
-		return err
-	}
-	curBase, err := mgr.Preflight(origM)
-	if err != nil || !equalStrMap(curBase, baseline) {
-		return secureio.Stop("The protected baseline changed during the maintenance transaction.")
-	}
-	var matchedModel *manifest.DeploymentManifest
-	var liveSnap *sa.Snapshot
-	for _, cand := range []*manifest.DeploymentManifest{origM, reqM} {
-		if snap, ierr := sa.Inventory(d.Host, cand, pid, 4, 200*time.Millisecond); ierr == nil {
-			matchedModel = cand
-			liveSnap = snap
-			break
-		}
-	}
-	if liveSnap == nil {
-		return secureio.Stop("Current SAs cannot be attributed to either journaled manifest.")
-	}
-	keys, err := keysFor(before)
-	if err != nil {
-		return err
-	}
-	obsNFT, err := d.replaceLive(mgr, matchedModel, origM, keys, pid, liveSnap, baseline)
-	if err != nil {
-		return err
-	}
-	if before != nil {
-		before.NFTSHA256 = obsNFT
-		before.HostBaseline = baseline
-	}
-	if err := secureio.WriteRecord(ActivePath, before); err != nil {
-		return err
-	}
-	if err := secureio.WriteRecord(InstalledPath, inst); err != nil {
-		return err
-	}
-	_ = rememberSites(inst, before, stringSliceFromAny(d.record["live_sites"]))
-	d.record["configuration_restored"] = true
-	d.record["data_path_restored"] = map[string]any{"status": "SKIP", "reason_code": "NO_PROBE"}
-	return nil
-}
-
-func stringSliceFromAny(v any) []string {
-	switch tv := v.(type) {
-	case []string:
-		return tv
-	case []any:
-		out := make([]string, 0, len(tv))
-		for _, item := range tv {
-			out = append(out, fmt.Sprint(item))
-		}
-		return out
-	default:
-		return nil
-	}
-}
-
 func (d *Deployment) backup(confirmed bool) (map[string]any, error) {
 	inst, err := InstalledRecord()
 	if err != nil {
@@ -1016,7 +963,7 @@ func (d *Deployment) backup(confirmed bool) (map[string]any, error) {
 	if err != nil {
 		return nil, err
 	}
-	m, _, err := live.ManifestFromActive(active)
+	m, activeProf, err := live.ManifestFromActive(active)
 	if err != nil {
 		return nil, err
 	}
@@ -1031,7 +978,7 @@ func (d *Deployment) backup(confirmed bool) (map[string]any, error) {
 	if !confirmed {
 		return map[string]any{"status": "PASS", "detail": "Dry-run; no snapshot written."}, nil
 	}
-	if _, err := keysFor(active); err != nil {
+	if _, _, err := keysFor(active, activeProf); err != nil {
 		return nil, err
 	}
 	id := newID()
@@ -1054,32 +1001,24 @@ func baselineChangedKeys(oldBase, newBase map[string]string) []string {
 	for k := range newBase {
 		seen[k] = struct{}{}
 	}
-	changed := make([]string, 0, len(seen))
+	var changed []string
 	for k := range seen {
 		if oldBase[k] != newBase[k] {
 			changed = append(changed, k)
 		}
 	}
-	sort.Strings(changed)
+	slices.Sort(changed)
 	return changed
 }
 
 func (d *Deployment) verifyRecordBaseline(inst *installer.Record, rec *live.ActiveRecord) (*manifest.DeploymentManifest, map[string]string, string, error) {
-	if _, err := keysFor(rec); err != nil {
-		return nil, nil, "", err
-	}
-	m, _, err := live.ManifestFromActive(rec)
+	_, prof, err := keysFor(rec, nil)
 	if err != nil {
 		return nil, nil, "", err
 	}
+	m := manifest.BuildManifest(prof)
 	mgr := resources.NewManager(d.Host, inst.Token, []*manifest.DeploymentManifest{m})
-	ownedNames := make(map[string]struct{})
-	if m != nil {
-		for _, l := range m.Links {
-			ownedNames[l.Name()] = struct{}{}
-		}
-	}
-	pid, err := d.Host.AssertDaemon(ownedNames)
+	pid, err := d.Host.AssertDaemon(mgr.LinkNames())
 	if err != nil {
 		return nil, nil, "", err
 	}
@@ -1219,7 +1158,7 @@ func (d *Deployment) saOp(action, site, kind string, confirmed bool) (map[string
 		plan["detail"] = "Dry-run; no SA was changed."
 		return plan, nil
 	}
-	if _, err := keysFor(active); err != nil {
+	if _, _, err := keysFor(active, nil); err != nil {
 		return nil, err
 	}
 	id := newID()
@@ -1352,7 +1291,7 @@ func (d *Deployment) dispatchInner(opts DispatchOptions) (map[string]any, error)
 		if err != nil {
 			return nil, err
 		}
-		if _, err := keysFor(active); err != nil {
+		if _, _, err := keysFor(active, nil); err != nil {
 			return nil, err
 		}
 		return live.ReconnectOwned(d.Host, inst, active, opts.Site, 3, 400*time.Millisecond)
@@ -1397,16 +1336,11 @@ func rememberSites(inst *installer.Record, active *live.ActiveRecord, sites []st
 	for _, s := range sites {
 		uniq[s] = struct{}{}
 	}
-	sorted := make([]string, 0, len(uniq))
-	for s := range uniq {
-		sorted = append(sorted, s)
-	}
-	sort.Strings(sorted)
 	b, _ := manifest.CanonicalJSON(active.Profile)
 	return secureio.WriteRecord(ReconnectPath, map[string]any{
 		"owner":          inst.Token,
 		"profile_sha256": manifest.Digest(b),
-		"sites":          sorted,
+		"sites":          slices.Sorted(maps.Keys(uniq)),
 	})
 }
 
@@ -1439,7 +1373,7 @@ func Boot(phase string) error {
 		p, _ := pending["phase"].(string)
 		interrupted = !Terminal[p]
 	}
-	activeM, _, err := live.ManifestFromActive(active)
+	activeM, activeProf, err := live.ManifestFromActive(active)
 	if err != nil {
 		return err
 	}
@@ -1483,7 +1417,7 @@ func Boot(phase string) error {
 	if err := live.AssertBaseline(active, baseline); err != nil {
 		return err
 	}
-	keys, err := keysFor(active)
+	keys, _, err := keysFor(active, activeProf)
 	if err != nil {
 		return err
 	}

@@ -10,7 +10,6 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
-	"sort"
 	"strconv"
 	"strings"
 	"syscall"
@@ -34,9 +33,25 @@ import (
 
 var Version = "4.2.12"
 
-const (
-	DefaultProfiles = "/etc/ipsecvpn/profiles"
-)
+func newFlagSet(name string, stderr io.Writer) *flag.FlagSet {
+	fs := flag.NewFlagSet(name, flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	return fs
+}
+
+func configFlags(fs *flag.FlagSet) (cfg, cfgLong *string) {
+	return fs.String("c", "", "config path"), fs.String("config", "", "config path")
+}
+
+func csvList(raw string) []string {
+	var out []string
+	for _, s := range strings.Split(raw, ",") {
+		if s = strings.TrimSpace(s); s != "" {
+			out = append(out, s)
+		}
+	}
+	return out
+}
 
 func main() {
 	os.Exit(run(os.Args[1:], os.Stdout, os.Stderr))
@@ -183,9 +198,8 @@ func runProfiles(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintln(stderr, "usage: ipsecvpn profiles list [--directory DIR] [--json]")
 		return 2
 	}
-	fs := flag.NewFlagSet("profiles list", flag.ContinueOnError)
-	fs.SetOutput(stderr)
-	dir := fs.String("directory", DefaultProfiles, "profile directory")
+	fs := newFlagSet("profiles list", stderr)
+	dir := fs.String("directory", transaction.ProfilesDir, "profile directory")
 	asJSON := fs.Bool("json", false, "JSON output")
 	if err := fs.Parse(args[1:]); err != nil {
 		return 2
@@ -195,7 +209,6 @@ func runProfiles(args []string, stdout, stderr io.Writer) int {
 	if err != nil && !os.IsNotExist(err) {
 		return emitError(&profile.ProfileError{Detail: "Could not list the profile directory."}, *asJSON, false, stdout, stderr)
 	}
-	sort.Slice(entries, func(i, j int) bool { return entries[i].Name() < entries[j].Name() })
 	var profiles []map[string]any
 	seen := make(map[string]bool)
 	failed := false
@@ -232,10 +245,8 @@ func runProfiles(args []string, stdout, stderr io.Writer) int {
 }
 
 func runValidate(args []string, stdout, stderr io.Writer) int {
-	fs := flag.NewFlagSet("validate", flag.ContinueOnError)
-	fs.SetOutput(stderr)
-	cfg := fs.String("c", "", "config path")
-	cfgLong := fs.String("config", "", "config path")
+	fs := newFlagSet("validate", stderr)
+	cfg, cfgLong := configFlags(fs)
 	asJSON := fs.Bool("json", false, "JSON output")
 	if err := fs.Parse(args); err != nil {
 		return 2
@@ -257,8 +268,7 @@ func runValidate(args []string, stdout, stderr io.Writer) int {
 }
 
 func runCheck(args []string, stdout, stderr io.Writer) int {
-	fs := flag.NewFlagSet("check", flag.ContinueOnError)
-	fs.SetOutput(stderr)
+	fs := newFlagSet("check", stderr)
 	asJSON := fs.Bool("json", false, "JSON output")
 	if err := fs.Parse(args); err != nil {
 		return 2
@@ -267,8 +277,7 @@ func runCheck(args []string, stdout, stderr io.Writer) int {
 }
 
 func runStatus(args []string, stdout, stderr io.Writer) int {
-	fs := flag.NewFlagSet("status", flag.ContinueOnError)
-	fs.SetOutput(stderr)
+	fs := newFlagSet("status", stderr)
 	asJSON := fs.Bool("json", false, "JSON output")
 	if err := fs.Parse(args); err != nil {
 		return 2
@@ -277,10 +286,8 @@ func runStatus(args []string, stdout, stderr io.Writer) int {
 }
 
 func runPlan(args []string, stdout, stderr io.Writer) int {
-	fs := flag.NewFlagSet("plan", flag.ContinueOnError)
-	fs.SetOutput(stderr)
-	cfg := fs.String("c", "", "config path")
-	cfgLong := fs.String("config", "", "config path")
+	fs := newFlagSet("plan", stderr)
+	cfg, cfgLong := configFlags(fs)
 	_ = fs.Bool("json", true, "JSON output")
 	if err := fs.Parse(args); err != nil {
 		return 2
@@ -298,10 +305,8 @@ func runPlan(args []string, stdout, stderr io.Writer) int {
 }
 
 func runRender(args []string, stdout, stderr io.Writer) int {
-	fs := flag.NewFlagSet("render", flag.ContinueOnError)
-	fs.SetOutput(stderr)
-	cfg := fs.String("c", "", "config path")
-	cfgLong := fs.String("config", "", "config path")
+	fs := newFlagSet("render", stderr)
+	cfg, cfgLong := configFlags(fs)
 	_ = fs.Bool("json", true, "JSON output")
 	if err := fs.Parse(args); err != nil {
 		return 2
@@ -323,10 +328,8 @@ func runRender(args []string, stdout, stderr io.Writer) int {
 }
 
 func runExportPeer(args []string, stdout, stderr io.Writer) int {
-	fs := flag.NewFlagSet("export-peer", flag.ContinueOnError)
-	fs.SetOutput(stderr)
-	cfg := fs.String("c", "", "config path")
-	cfgLong := fs.String("config", "", "config path")
+	fs := newFlagSet("export-peer", stderr)
+	cfg, cfgLong := configFlags(fs)
 	site := fs.String("site", "", "target site ID")
 	format := fs.String("format", "md", "md|json|tencent-json|hillstone-draft|strongswan-draft")
 	tmpl := fs.String("template", "auto", "auto|hillstone|generic")
@@ -348,17 +351,14 @@ func runExportPeer(args []string, stdout, stderr io.Writer) int {
 	}
 
 	switch *format {
-	case "md":
+	case "md", "json":
 		params, err := handoff.PeerParameters(p, *site, *tmpl)
 		if err != nil {
-			return emitError(err, false, false, stdout, stderr)
+			return emitError(err, *format == "json", false, stdout, stderr)
 		}
-		fmt.Fprint(stdout, handoff.RenderPeerMarkdown(params))
-		return 0
-	case "json":
-		params, err := handoff.PeerParameters(p, *site, *tmpl)
-		if err != nil {
-			return emitError(err, true, false, stdout, stderr)
+		if *format == "md" {
+			fmt.Fprint(stdout, handoff.RenderPeerMarkdown(params))
+			return 0
 		}
 		return emitResult(params, true, stdout, stderr)
 	case "tencent-json":
@@ -368,15 +368,9 @@ func runExportPeer(args []string, stdout, stderr io.Writer) int {
 		}
 		writeJSON(stdout, tc)
 		return 0
-	case "hillstone-draft":
-		draft, err := handoff.RenderVendorDraft(p, *site, "hillstone", "")
-		if err != nil {
-			return emitError(err, false, false, stdout, stderr)
-		}
-		fmt.Fprint(stdout, draft)
-		return 0
-	case "strongswan-draft":
-		draft, err := handoff.RenderVendorDraft(p, *site, "strongswan", "")
+	case "hillstone-draft", "strongswan-draft":
+		vendor := strings.TrimSuffix(*format, "-draft")
+		draft, err := handoff.RenderVendorDraft(p, *site, vendor, "")
 		if err != nil {
 			return emitError(err, false, false, stdout, stderr)
 		}
@@ -389,13 +383,11 @@ func runExportPeer(args []string, stdout, stderr io.Writer) int {
 }
 
 func runHostAction(action string, args []string, stdout, stderr io.Writer) int {
-	fs := flag.NewFlagSet(action, flag.ContinueOnError)
-	fs.SetOutput(stderr)
+	fs := newFlagSet(action, stderr)
 	dryRun := fs.Bool("dry-run", false, "dry-run mode")
 	confirm := fs.Bool("confirm", false, "confirm write")
 	asJSON := fs.Bool("json", false, "JSON output")
-	cfg := fs.String("c", "", "config path")
-	cfgLong := fs.String("config", "", "config path")
+	cfg, cfgLong := configFlags(fs)
 	toID := fs.String("to", "", "backup ID")
 	maint := fs.Bool("maintenance", false, "explicit maintenance window")
 	site := fs.String("site", "", "site ID")
@@ -449,15 +441,25 @@ func runHostAction(action string, args []string, stdout, stderr io.Writer) int {
 	return emitResult(res, *asJSON, stdout, stderr)
 }
 
+func attachHubGate(apply, locked bool, expectedAction string, out map[string]any, err error) error {
+	if err != nil || !apply || out["action"] != expectedAction {
+		return err
+	}
+	gate, gerr := transaction.ApplyHubXFRMGate(locked, nil)
+	if gerr != nil {
+		return gerr
+	}
+	out["hub_gate"] = gate
+	return nil
+}
+
 func runFailover(args []string, stdout, stderr io.Writer) int {
 	if len(args) == 0 {
 		fmt.Fprintln(stderr, "usage: ipsecvpn failover status|evaluate|switch-backup|failback|set-role")
 		return 2
 	}
 	sub := args[0]
-	rest := args[1:]
-	fs := flag.NewFlagSet("failover "+sub, flag.ContinueOnError)
-	fs.SetOutput(stderr)
+	fs := newFlagSet("failover "+sub, stderr)
 	stateFile := fs.String("state-file", "", "failover state JSON path")
 	asJSON := fs.Bool("json", false, "JSON output")
 	applyGate := fs.Bool("apply-gate", false, "apply Hub XFRM down/up gate")
@@ -471,7 +473,7 @@ func runFailover(args []string, stdout, stderr io.Writer) int {
 	force := fs.Bool("force", false, "emergency override")
 	dryRun := fs.Bool("dry-run", false, "dry-run")
 	confirm := fs.Bool("confirm", false, "confirm")
-	if err := fs.Parse(rest); err != nil {
+	if err := fs.Parse(args[1:]); err != nil {
 		return 2
 	}
 
@@ -494,15 +496,9 @@ func runFailover(args []string, stdout, stderr io.Writer) int {
 			return 2
 		}
 		out, err := ctrl.Evaluate(*primaryHealthy, *backupHealthy, 0, *reason)
+		err = attachHubGate(*applyGate, true, "SWITCH_TO_BACKUP", out, err)
 		if err != nil {
 			return emitError(err, *asJSON, true, stdout, stderr)
-		}
-		if *applyGate && out["action"] == "SWITCH_TO_BACKUP" {
-			gate, gerr := transaction.ApplyHubXFRMGate(true, nil)
-			if gerr != nil {
-				return emitError(gerr, *asJSON, true, stdout, stderr)
-			}
-			out["hub_gate"] = gate
 		}
 		return emitResult(out, *asJSON, stdout, stderr)
 
@@ -526,22 +522,10 @@ func runFailover(args []string, stdout, stderr io.Writer) int {
 		switch sub {
 		case "switch-backup":
 			out, err = ctrl.ManualSwitchToBackup(*operator, true, *reason, 0)
-			if err == nil && *applyGate && out["action"] == "SWITCH_TO_BACKUP" {
-				gate, gerr := transaction.ApplyHubXFRMGate(true, nil)
-				if gerr != nil {
-					return emitError(gerr, *asJSON, true, stdout, stderr)
-				}
-				out["hub_gate"] = gate
-			}
+			err = attachHubGate(*applyGate, true, "SWITCH_TO_BACKUP", out, err)
 		case "failback":
 			out, err = ctrl.ConfirmFailback(*operator, true, *force, 0)
-			if err == nil && *applyGate && out["action"] == "SWITCH_TO_PRIMARY" {
-				gate, gerr := transaction.ApplyHubXFRMGate(false, nil)
-				if gerr != nil {
-					return emitError(gerr, *asJSON, true, stdout, stderr)
-				}
-				out["hub_gate"] = gate
-			}
+			err = attachHubGate(*applyGate, false, "SWITCH_TO_PRIMARY", out, err)
 		case "set-role":
 			if *role == "" {
 				return emitError(errors.New("set-role requires --role primary|backup"), *asJSON, true, stdout, stderr)
@@ -574,8 +558,7 @@ func runProbe(args []string, stdout, stderr io.Writer) int {
 		return 2
 	}
 	op := args[0]
-	fs := flag.NewFlagSet("probe "+op, flag.ContinueOnError)
-	fs.SetOutput(stderr)
+	fs := newFlagSet("probe "+op, stderr)
 	src := fs.String("source", "", "local LAN IPv4")
 	srcPort := fs.Int("source-port", 41500, "local UDP port")
 	dst := fs.String("target", "", "peer LAN IPv4")
@@ -610,7 +593,7 @@ func runProbe(args []string, stdout, stderr io.Writer) int {
 		}
 		return 0
 	}
-	receipts, err := telemetry.ProbeUDP(key, localAddr, peerAddr, *count, time.Duration(*timeoutMs)*time.Millisecond)
+	receipts, err := telemetry.ProbeUDP(context.Background(), key, localAddr, peerAddr, *count, time.Duration(*timeoutMs)*time.Millisecond)
 	if err != nil {
 		return emitError(err, true, true, stdout, stderr)
 	}
@@ -624,10 +607,8 @@ func runMonitor(args []string, stdout, stderr io.Writer) int {
 		return 2
 	}
 	sub := args[0]
-	fs := flag.NewFlagSet("monitor "+sub, flag.ContinueOnError)
-	fs.SetOutput(stderr)
-	cfg := fs.String("c", "", "config path")
-	cfgLong := fs.String("config", "", "config path")
+	fs := newFlagSet("monitor "+sub, stderr)
+	cfg, cfgLong := configFlags(fs)
 	dbPath := fs.String("db", storage.DefaultDBPath, "SQLite DB path")
 	site := fs.String("site", "", "site ID filter")
 	windowMin := fs.Int("window-minutes", 60, "timeline lookback minutes")
@@ -688,19 +669,10 @@ func runMonitor(args []string, stdout, stderr io.Writer) int {
 		}
 		defer st.Close()
 		now := time.Now().UnixMilli()
-		samples, err := st.QueryMetricSamples(*site, now-5*60_000, now, 200)
+		latest, err := st.LatestMetricSamplesBySite(*site, now-5*60_000, now)
 		if err != nil {
 			return emitError(err, false, true, stdout, stderr)
 		}
-		latestBySite := make(map[string]storage.MetricSample)
-		for _, s := range samples {
-			latestBySite[s.SiteID] = s
-		}
-		latest := make([]storage.MetricSample, 0, len(latestBySite))
-		for _, s := range latestBySite {
-			latest = append(latest, s)
-		}
-		sort.Slice(latest, func(i, j int) bool { return latest[i].SiteID < latest[j].SiteID })
 		fmt.Fprint(stdout, telemetry.RenderPrometheusMetrics(len(latest) > 0, "READY", latest))
 		return 0
 
@@ -715,8 +687,7 @@ func runAlert(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintln(stderr, "usage: ipsecvpn alert test-feishu --webhook URL [--secret SECRET] [--message TEXT]")
 		return 2
 	}
-	fs := flag.NewFlagSet("alert test-feishu", flag.ContinueOnError)
-	fs.SetOutput(stderr)
+	fs := newFlagSet("alert test-feishu", stderr)
 	webhook := fs.String("webhook", "", "official Feishu bot webhook URL")
 	secret := fs.String("secret", "", "optional Feishu signing secret")
 	message := fs.String("message", "", "optional custom message text")
@@ -741,8 +712,7 @@ func runAgent(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintln(stderr, "usage: ipsecvpn agent serve [--socket PATH] [--db PATH] [--interval 15s] [--allow-uid UID]")
 		return 2
 	}
-	fs := flag.NewFlagSet("agent serve", flag.ContinueOnError)
-	fs.SetOutput(stderr)
+	fs := newFlagSet("agent serve", stderr)
 	sock := fs.String("socket", rpc.DefaultSocketPath, "Unix socket path")
 	dbPath := fs.String("db", storage.DefaultDBPath, "SQLite database path")
 	interval := fs.Duration("interval", 15*time.Second, "telemetry sample interval")
@@ -754,11 +724,7 @@ func runAgent(args []string, stdout, stderr io.Writer) int {
 	}
 
 	allowedUIDs := map[uint32]bool{}
-	for _, part := range strings.Split(*allowUIDsStr, ",") {
-		part = strings.TrimSpace(part)
-		if part == "" {
-			continue
-		}
+	for _, part := range csvList(*allowUIDsStr) {
 		if v, err := strconv.ParseUint(part, 10, 32); err == nil {
 			allowedUIDs[uint32(v)] = true
 		}
@@ -778,7 +744,6 @@ func runAgent(args []string, stdout, stderr io.Writer) int {
 	d := agent.New(agent.Config{
 		SocketPath:    *sock,
 		SocketGID:     *socketGID,
-		DBPath:        *dbPath,
 		Interval:      *interval,
 		RetentionDays: *retention,
 		AllowedUIDs:   allowedUIDs,
@@ -795,8 +760,7 @@ func runWeb(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintln(stderr, "usage: ipsecvpn web serve [--listen :18443] [--db PATH] [--agent-socket PATH] [--cert PATH] [--key PATH] [--public-ip IP] [--demo]")
 		return 2
 	}
-	fs := flag.NewFlagSet("web serve", flag.ContinueOnError)
-	fs.SetOutput(stderr)
+	fs := newFlagSet("web serve", stderr)
 	listen := fs.String("listen", ":18443", "HTTPS listen address")
 	dbPath := fs.String("db", storage.DefaultDBPath, "SQLite database path")
 	agentSock := fs.String("agent-socket", rpc.DefaultSocketPath, "Agent Unix socket path")
@@ -821,16 +785,10 @@ func runWeb(args []string, stdout, stderr io.Writer) int {
 		agentClient = rpc.NewUnixClient(*agentSock)
 	}
 	staticFS, _ := webassets.DistFS()
-	var ips []string
-	for _, s := range strings.Split(*publicIPs, ",") {
-		if s = strings.TrimSpace(s); s != "" {
-			ips = append(ips, s)
-		}
-	}
 
 	srv := web.NewServer(web.Config{
 		ListenAddr:        *listen,
-		PublicIPs:         ips,
+		PublicIPs:         csvList(*publicIPs),
 		CertPath:          *certPath,
 		KeyPath:           *keyPath,
 		FailoverStateFile: *failoverPath,

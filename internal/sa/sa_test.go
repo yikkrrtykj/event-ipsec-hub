@@ -17,10 +17,7 @@ func TestParseVICIRouteBasedAndPerPairCorrelation(t *testing.T) {
 	}
 	// Give ob-venue-2 (per_pair) 2 server CIDRs so it spawns 2 CHILD SAs
 	p.TrafficPolicy.AllowedSitePairs[1].BCIDRs = []string{"10.100.10.0/24", "10.100.20.0/24"}
-	m, err := manifest.BuildManifest(p)
-	if err != nil {
-		t.Fatalf("BuildManifest: %v", err)
-	}
+	m := manifest.BuildManifest(p)
 
 	var ob1, ob2 manifest.Link
 	for _, l := range m.Links {
@@ -195,10 +192,7 @@ func TestParseVICIAndCorrelateIKEv1RekeyedChildCoexistence(t *testing.T) {
 		t.Fatal("expected security block")
 	}
 	p.Security.IKEVersion = &one
-	m, err := manifest.BuildManifest(p)
-	if err != nil {
-		t.Fatalf("BuildManifest: %v", err)
-	}
+	m := manifest.BuildManifest(p)
 
 	var ob1 manifest.Link
 	for _, l := range m.Links {
@@ -320,10 +314,7 @@ func TestParseVICIAndCorrelateIKEv1RekeyedChildCoexistence(t *testing.T) {
 	// IKEv2 must STILL reject duplicate INSTALLED children and duplicate IKE SAs.
 	two := 2
 	p.Security.IKEVersion = &two
-	mV2, err := manifest.BuildManifest(p)
-	if err != nil {
-		t.Fatalf("BuildManifest v2: %v", err)
-	}
+	mV2 := manifest.BuildManifest(p)
 	var ob1V2 manifest.Link
 	for _, l := range mV2.Links {
 		if l.SiteID == "ob-venue-1" {
@@ -398,10 +389,7 @@ func TestParseVICIAndCorrelateIKEv1MultiIKEGenerations(t *testing.T) {
 	}
 	one := 1
 	p.Security.IKEVersion = &one
-	m, err := manifest.BuildManifest(p)
-	if err != nil {
-		t.Fatalf("BuildManifest: %v", err)
-	}
+	m := manifest.BuildManifest(p)
 
 	var ob1 manifest.Link
 	for _, l := range m.Links {

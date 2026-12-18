@@ -56,13 +56,6 @@ var (
 		netip.MustParsePrefix("240.0.0.0/4"),
 		netip.MustParsePrefix("255.255.255.255/32"),
 	}
-	backupHandoffFields = []string{
-		"public_endpoint",
-		"tunnel_name",
-		"remote_cidrs",
-		"route_priority",
-		"track_target",
-	}
 )
 
 // ProfileError represents a safe-to-display validation or parsing error without echoing raw inputs.
@@ -144,15 +137,17 @@ func LoadProfile(path string) (*Profile, error) {
 	if ext != ".yaml" && ext != ".yml" {
 		return nil, profileErr("Select a readable .yaml or .yml profile.")
 	}
-	info, err := os.Stat(path)
-	if err != nil || !info.Mode().IsRegular() {
-		return nil, profileErr("Select a readable .yaml or .yml profile.")
-	}
 	f, err := os.Open(path)
 	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, profileErr("Select a readable .yaml or .yml profile.")
+		}
 		return nil, profileErr("Could not read a single UTF-8 YAML profile.")
 	}
 	defer f.Close()
+	if info, err := f.Stat(); err != nil || !info.Mode().IsRegular() {
+		return nil, profileErr("Select a readable .yaml or .yml profile.")
+	}
 	data, err := io.ReadAll(io.LimitReader(f, MaxProfileBytes+1))
 	if err != nil {
 		return nil, profileErr("Could not read a single UTF-8 YAML profile.")
@@ -311,12 +306,7 @@ func ValidateRaw(raw map[string]any) (*Profile, error) {
 		}
 	}
 
-	if err := checkStrictTypes(raw, ""); err != nil {
-		return nil, err
-	}
-
-	// Normalize for jsonschema/v6 validation (convert floatValue -> float64, check finiteness).
-	normalized, err := normalizeForSchema(raw)
+	normalized, err := checkAndNormalize(raw, "")
 	if err != nil {
 		return nil, err
 	}
@@ -349,10 +339,11 @@ func ValidateRaw(raw map[string]any) (*Profile, error) {
 	}
 	p.Raw = normalized.(map[string]any)
 
-	if err := validateTopology(&p); err != nil {
+	siteMap, err := validateTopology(&p)
+	if err != nil {
 		return nil, err
 	}
-	if err := validateOptionalPaths(&p); err != nil {
+	if err := validateOptionalPaths(&p, siteMap); err != nil {
 		return nil, err
 	}
 	return &p, nil
@@ -378,58 +369,23 @@ var integerOnlyPaths = map[string]bool{
 	"monitoring.probes.*.port":               true,
 }
 
-func checkStrictTypes(v any, path string) error {
+var knownSchemaKeywords = map[string]bool{
+	"required": true, "minItems": true, "maxItems": true, "uniqueItems": true,
+	"additionalProperties": true, "pattern": true, "format": true, "type": true,
+	"minimum": true, "maximum": true, "exclusiveMinimum": true, "const": true,
+	"enum": true, "dependentRequired": true, "not": true, "minLength": true, "maxLength": true,
+}
+
+func checkAndNormalize(v any, path string) (any, error) {
 	switch val := v.(type) {
 	case map[string]any:
+		out := make(map[string]any, len(val))
 		for k, child := range val {
 			next := k
 			if path != "" {
 				next = path + "." + k
 			}
-			if err := checkStrictTypes(child, next); err != nil {
-				return err
-			}
-		}
-	case []any:
-		for _, child := range val {
-			next := "*"
-			if path != "" {
-				next = path + ".*"
-			}
-			if err := checkStrictTypes(child, next); err != nil {
-				return err
-			}
-		}
-	case floatValue:
-		if math.IsNaN(float64(val)) || math.IsInf(float64(val), 0) {
-			if strings.HasPrefix(path, "monitoring.thresholds.") {
-				return profileErr("Monitoring thresholds must be finite.")
-			}
-			return profileErr("Schema violation at %s (type).", path)
-		}
-		if integerOnlyPaths[path] {
-			return profileErr("Schema violation at %s (type).", path)
-		}
-	case float64:
-		if math.IsNaN(val) || math.IsInf(val, 0) {
-			if strings.HasPrefix(path, "monitoring.thresholds.") {
-				return profileErr("Monitoring thresholds must be finite.")
-			}
-			return profileErr("Schema violation at %s (type).", path)
-		}
-		if integerOnlyPaths[path] {
-			return profileErr("Schema violation at %s (type).", path)
-		}
-	}
-	return nil
-}
-
-func normalizeForSchema(v any) (any, error) {
-	switch val := v.(type) {
-	case map[string]any:
-		out := make(map[string]any, len(val))
-		for k, child := range val {
-			n, err := normalizeForSchema(child)
+			n, err := checkAndNormalize(child, next)
 			if err != nil {
 				return nil, err
 			}
@@ -438,16 +394,35 @@ func normalizeForSchema(v any) (any, error) {
 		return out, nil
 	case []any:
 		out := make([]any, len(val))
+		next := "*"
+		if path != "" {
+			next = path + ".*"
+		}
 		for i, child := range val {
-			n, err := normalizeForSchema(child)
+			n, err := checkAndNormalize(child, next)
 			if err != nil {
 				return nil, err
 			}
 			out[i] = n
 		}
 		return out, nil
-	case floatValue:
-		return float64(val), nil
+	case floatValue, float64:
+		var fv float64
+		if f, ok := val.(floatValue); ok {
+			fv = float64(f)
+		} else {
+			fv = val.(float64)
+		}
+		if math.IsNaN(fv) || math.IsInf(fv, 0) {
+			if strings.HasPrefix(path, "monitoring.thresholds.") {
+				return nil, profileErr("Monitoring thresholds must be finite.")
+			}
+			return nil, profileErr("Schema violation at %s (type).", path)
+		}
+		if integerOnlyPaths[path] {
+			return nil, profileErr("Schema violation at %s (type).", path)
+		}
+		return fv, nil
 	case int:
 		return json.Number(strconv.Itoa(val)), nil
 	case int64:
@@ -475,21 +450,12 @@ func schemaKeyword(ve *jsonschema.ValidationError) string {
 	if len(loc) == 0 {
 		return "validation"
 	}
-	last := loc[len(loc)-1]
-	// In schema locations like ["properties", "sites", "minItems"], last is the keyword.
-	// If it's a nested property name under dependentRequired/properties, walk back to known keyword.
-	known := map[string]bool{
-		"required": true, "minItems": true, "maxItems": true, "uniqueItems": true,
-		"additionalProperties": true, "pattern": true, "format": true, "type": true,
-		"minimum": true, "maximum": true, "exclusiveMinimum": true, "const": true,
-		"enum": true, "dependentRequired": true, "not": true, "minLength": true, "maxLength": true,
-	}
 	for i := len(loc) - 1; i >= 0; i-- {
-		if known[loc[i]] {
+		if knownSchemaKeywords[loc[i]] {
 			return loc[i]
 		}
 	}
-	return last
+	return loc[len(loc)-1]
 }
 
 func requireUnique[T comparable](values []T, label string) error {
@@ -545,7 +511,7 @@ func addrInAny(a netip.Addr, list []netip.Prefix) bool {
 	return false
 }
 
-func validateTopology(p *Profile) error {
+func validateTopology(p *Profile) (map[string]Site, error) {
 	siteIDs := make([]string, 0, len(p.Sites))
 	siteMap := make(map[string]Site, len(p.Sites))
 	for _, s := range p.Sites {
@@ -553,7 +519,7 @@ func validateTopology(p *Profile) error {
 		siteMap[s.ID] = s
 	}
 	if err := requireUnique(siteIDs, "Site IDs"); err != nil {
-		return err
+		return nil, err
 	}
 
 	linkKeyIDs := make([]string, 0, len(p.SiteLinks))
@@ -569,13 +535,13 @@ func validateTopology(p *Profile) error {
 		linkSiteSet[l.SiteID] = struct{}{}
 	}
 	if err := requireUnique(linkKeyIDs, "Site link IDs"); err != nil {
-		return err
+		return nil, err
 	}
 	if err := requireUnique(ifIDs, "XFRM interface IDs"); err != nil {
-		return err
+		return nil, err
 	}
 	if err := requireUnique(secretRefs, "PSK references"); err != nil {
-		return err
+		return nil, err
 	}
 
 	var tunnelPrefixes []netip.Prefix
@@ -592,35 +558,37 @@ func validateTopology(p *Profile) error {
 			ikeProp = p.Security.IKEProposal
 		}
 		if ver == 1 && strings.Contains(ikeProp, "gcm") {
-			return profileErr("IKEv1 Phase 1 requires CBC encryption (e.g. AES-256-CBC), not GCM.")
+			return nil, profileErr("IKEv1 Phase 1 requires CBC encryption (e.g. AES-256-CBC), not GCM.")
 		}
 		if l.TunnelLocalCIDR == "" {
 			continue
 		}
 		pref, err := netip.ParsePrefix(l.TunnelLocalCIDR)
 		if err != nil || !pref.Addr().Is4() || pref.Bits() < 29 || pref.Bits() > 31 {
-			return profileErr("Invalid tunnel_local_cidr (expected IPv4 /29, /30, or /31 host CIDR).")
+			return nil, profileErr("Invalid tunnel_local_cidr (expected IPv4 /29, /30, or /31 host CIDR).")
 		}
 		if pref.Bits() < 31 {
-			// Reject network address (masked == addr) for /29 and /30.
-			if pref.Addr() == pref.Masked().Addr() {
-				return profileErr("tunnel_local_cidr must specify a host address, not the network address.")
+			base := pref.Masked().Addr().As4()
+			bcast := base
+			bcast[3] += byte((1 << (32 - pref.Bits())) - 1)
+			if pref.Addr() == pref.Masked().Addr() || pref.Addr() == netip.AddrFrom4(bcast) {
+				return nil, profileErr("tunnel_local_cidr must specify a host address, not the network or broadcast address.")
 			}
 		}
 		for _, prev := range tunnelPrefixes {
 			if prev.Overlaps(pref) {
-				return profileErr("tunnel_local_cidr subnets must not overlap across links.")
+				return nil, profileErr("tunnel_local_cidr subnets must not overlap across links.")
 			}
 		}
 		tunnelPrefixes = append(tunnelPrefixes, pref)
 	}
 
 	if len(linkSiteSet) != len(siteMap) {
-		return profileErr("Each site must have exactly one link (or Dual-ISP links) and no unknown links.")
+		return nil, profileErr("Each site must have exactly one link (or Dual-ISP links) and no unknown links.")
 	}
 	for sid := range linkSiteSet {
 		if _, ok := siteMap[sid]; !ok {
-			return profileErr("Each site must have exactly one link (or Dual-ISP links) and no unknown links.")
+			return nil, profileErr("Each site must have exactly one link (or Dual-ISP links) and no unknown links.")
 		}
 	}
 
@@ -632,7 +600,7 @@ func validateTopology(p *Profile) error {
 		for _, l := range slinks {
 			if l.UplinkID != "" {
 				if _, ok := uplinksMap[l.UplinkID]; !ok {
-					return profileErr("A site_link references an unknown site uplink_id.")
+					return nil, profileErr("A site_link references an unknown site uplink_id.")
 				}
 			}
 		}
@@ -641,19 +609,19 @@ func validateTopology(p *Profile) error {
 			priorities := make([]int, 0, len(slinks))
 			for _, l := range slinks {
 				if l.ID == "" || l.UplinkID == "" {
-					return profileErr("Multi-link Dual-ISP sites require explicit id and uplink_id on each site_link.")
+					return nil, profileErr("Multi-link Dual-ISP sites require explicit id and uplink_id on each site_link.")
 				}
 				uplinkBindings = append(uplinkBindings, l.UplinkID)
 				if l.RoutePriority == nil {
-					return profileErr("Multi-link Dual-ISP sites require distinct route_priority (ECMP unsupported).")
+					return nil, profileErr("Multi-link Dual-ISP sites require distinct route_priority (ECMP unsupported).")
 				}
 				priorities = append(priorities, *l.RoutePriority)
 			}
 			if err := requireUnique(uplinkBindings, "Uplink bindings within a site"); err != nil {
-				return err
+				return nil, err
 			}
 			if err := requireUnique(priorities, "Route priorities across same-site Dual-ISP links"); err != nil {
-				return err
+				return nil, err
 			}
 		}
 	}
@@ -664,14 +632,14 @@ func validateTopology(p *Profile) error {
 		_, okA := siteMap[pair.A]
 		_, okB := siteMap[pair.B]
 		if pair.A == pair.B || !okA || !okB {
-			return profileErr("Each allowed pair must explicitly connect two distinct defined sites.")
+			return nil, profileErr("Each allowed pair must explicitly connect two distinct defined sites.")
 		}
 		key := [2]string{pair.A, pair.B}
 		if key[0] > key[1] {
 			key[0], key[1] = key[1], key[0]
 		}
 		if _, dup := seenPairs[key]; dup {
-			return profileErr("Duplicate allowed_site_pairs entries are not allowed.")
+			return nil, profileErr("Duplicate allowed_site_pairs entries are not allowed.")
 		}
 		seenPairs[key] = struct{}{}
 		connectedSites[pair.A] = struct{}{}
@@ -679,17 +647,17 @@ func validateTopology(p *Profile) error {
 
 		for _, cidr := range pair.ACIDRs {
 			if !slices.Contains(siteMap[pair.A].LANCIDRs, cidr) {
-				return profileErr("Authorized CIDRs must be listed in the matching site LAN.")
+				return nil, profileErr("Authorized CIDRs must be listed in the matching site LAN.")
 			}
 		}
 		for _, cidr := range pair.BCIDRs {
 			if !slices.Contains(siteMap[pair.B].LANCIDRs, cidr) {
-				return profileErr("Authorized CIDRs must be listed in the matching site LAN.")
+				return nil, profileErr("Authorized CIDRs must be listed in the matching site LAN.")
 			}
 		}
 	}
 	if len(siteMap) >= 2 && len(connectedSites) != len(siteMap) {
-		return profileErr("Every declared site must participate in at least one allowed_site_pairs rule.")
+		return nil, profileErr("Every declared site must participate in at least one allowed_site_pairs rule.")
 	}
 
 	var networks []netip.Prefix
@@ -697,13 +665,13 @@ func validateTopology(p *Profile) error {
 		for _, c := range s.LANCIDRs {
 			pref, err := netip.ParsePrefix(c)
 			if err != nil || !pref.Addr().Is4() {
-				return profileErr("Invalid IPv4 LAN CIDR.")
+				return nil, profileErr("Invalid IPv4 LAN CIDR.")
 			}
 			if pref.Bits() == 0 {
-				return profileErr("Default routes and wildcard traffic selectors are unsupported.")
+				return nil, profileErr("Default routes and wildcard traffic selectors are unsupported.")
 			}
 			if overlapsAny(pref, NonUnicastLANs) {
-				return profileErr("Site LANs must not include special-use non-forwardable addresses.")
+				return nil, profileErr("Site LANs must not include special-use non-forwardable addresses.")
 			}
 			networks = append(networks, pref)
 		}
@@ -716,7 +684,7 @@ func validateTopology(p *Profile) error {
 	})
 	for i := 0; i+1 < len(networks); i++ {
 		if networks[i].Overlaps(networks[i+1]) {
-			return profileErr("Site LAN CIDRs must not overlap.")
+			return nil, profileErr("Site LAN CIDRs must not overlap.")
 		}
 	}
 
@@ -726,7 +694,7 @@ func validateTopology(p *Profile) error {
 		primaryEndpoints = append(primaryEndpoints, s.PublicEndpoint)
 	}
 	if err := requireUnique(primaryEndpoints, "Primary public endpoints"); err != nil {
-		return err
+		return nil, err
 	}
 	endpoints := make(map[string]struct{}, len(primaryEndpoints))
 	for _, ep := range primaryEndpoints {
@@ -744,10 +712,10 @@ func validateTopology(p *Profile) error {
 				}
 			}
 			if err := requireUnique(uIDs, "Uplink IDs within a site"); err != nil {
-				return err
+				return nil, err
 			}
 			if !hasPrimary {
-				return profileErr("A site's primary public endpoint must be in its listed uplinks.")
+				return nil, profileErr("A site's primary public endpoint must be in its listed uplinks.")
 			}
 		}
 	}
@@ -760,7 +728,7 @@ func validateTopology(p *Profile) error {
 	}
 	for ep := range endpoints {
 		if !IsPublicEndpoint(ep) {
-			return profileErr("Public endpoints must be unicast public or RFC 5737 IPv4 addresses.")
+			return nil, profileErr("Public endpoints must be unicast public or RFC 5737 IPv4 addresses.")
 		}
 	}
 
@@ -772,7 +740,7 @@ func validateTopology(p *Profile) error {
 			}
 			addr, err := netip.ParseAddr(rawIP)
 			if err != nil || !addr.Is4() || addrInAny(addr, NonUnicastLANs) {
-				return profileErr("Outer gateways and source IPs must be unicast IPv4 addresses.")
+				return nil, profileErr("Outer gateways and source IPs must be unicast IPv4 addresses.")
 			}
 			outerAddresses = append(outerAddresses, addr)
 		}
@@ -783,7 +751,7 @@ func validateTopology(p *Profile) error {
 	}
 	for _, addr := range outerAddresses {
 		if addrInAny(addr, networks) {
-			return profileErr("A site LAN would capture an outer peer, gateway or source address.")
+			return nil, profileErr("A site LAN would capture an outer peer, gateway or source address.")
 		}
 	}
 
@@ -796,7 +764,7 @@ func validateTopology(p *Profile) error {
 	for _, l := range p.SiteLinks {
 		if l.OuterPath.RouteTable != nil {
 			if l.OuterPath.Interface == "auto" || l.OuterPath.SourceIP == "" || l.OuterPath.Gateway == "" {
-				return profileErr("Dual-ISP symmetric return (outer_path.route_table) requires explicit interface, source_ip, and gateway.")
+				return nil, profileErr("Dual-ISP symmetric return (outer_path.route_table) requires explicit interface, source_ip, and gateway.")
 			}
 			b := tableBinding{
 				iface:   l.OuterPath.Interface,
@@ -804,12 +772,12 @@ func validateTopology(p *Profile) error {
 				gateway: l.OuterPath.Gateway,
 			}
 			if existing, ok := tableBindings[*l.OuterPath.RouteTable]; ok && existing != b {
-				return profileErr("Conflicting outer_path bindings share the same route_table.")
+				return nil, profileErr("Conflicting outer_path bindings share the same route_table.")
 			}
 			tableBindings[*l.OuterPath.RouteTable] = b
 		}
 	}
-	return nil
+	return siteMap, nil
 }
 
 // AuthorizedPairs returns normalized bidirectional forwarding rules from allowed_site_pairs.
@@ -868,19 +836,22 @@ func AuthorizedLANs(p *Profile) map[string][]string {
 	return result
 }
 
-// AuthorizedRemoteLANs returns the union of remote CIDRs that siteID is authorized to reach.
-func AuthorizedRemoteLANs(p *Profile, siteID string) []string {
-	var result []string
+// AuthorizedRemoteLANsBySite builds the authorized remote CIDRs map for all sites in a single O(S+P) pass.
+func AuthorizedRemoteLANsBySite(p *Profile) map[string][]string {
+	out := make(map[string][]string, len(p.Sites))
 	for _, rule := range AuthorizedPairs(p) {
-		if rule.SourceSiteID == siteID {
-			for _, c := range rule.TargetCIDRs {
-				if !slices.Contains(result, c) {
-					result = append(result, c)
-				}
+		for _, c := range rule.TargetCIDRs {
+			if !slices.Contains(out[rule.SourceSiteID], c) {
+				out[rule.SourceSiteID] = append(out[rule.SourceSiteID], c)
 			}
 		}
 	}
-	return result
+	return out
+}
+
+// AuthorizedRemoteLANs returns the union of remote CIDRs that siteID is authorized to reach.
+func AuthorizedRemoteLANs(p *Profile, siteID string) []string {
+	return AuthorizedRemoteLANsBySite(p)[siteID]
 }
 
 // EvaluateBackupReadiness reports offline backup handoff completeness.
@@ -938,12 +909,7 @@ func EvaluateBackupReadiness(p *Profile) BackupReadiness {
 	}
 }
 
-func validateOptionalPaths(p *Profile) error {
-	siteMap := make(map[string]Site, len(p.Sites))
-	for _, s := range p.Sites {
-		siteMap[s.ID] = s
-	}
-
+func validateOptionalPaths(p *Profile, siteMap map[string]Site) error {
 	if p.Backup.Enabled {
 		blSiteIDs := make([]string, 0, len(p.Backup.Links))
 		for _, bl := range p.Backup.Links {
@@ -970,6 +936,7 @@ func validateOptionalPaths(p *Profile) error {
 				primaryEndpoints[l.OuterPath.Gateway] = struct{}{}
 			}
 		}
+		remoteBySite := AuthorizedRemoteLANsBySite(p)
 
 		for _, bl := range p.Backup.Links {
 			site, ok := siteMap[bl.SiteID]
@@ -999,7 +966,7 @@ func validateOptionalPaths(p *Profile) error {
 					return profileErr("A backup link references an unknown local uplink.")
 				}
 			}
-			remoteLANs := AuthorizedRemoteLANs(p, bl.SiteID)
+			remoteLANs := remoteBySite[bl.SiteID]
 			for _, rc := range bl.RemoteCIDRs {
 				if !slices.Contains(remoteLANs, rc) {
 					return profileErr("Backup route CIDRs exceed the authorized remote LANs.")
@@ -1028,13 +995,6 @@ func validateOptionalPaths(p *Profile) error {
 		}
 		if interval+timeout >= ttl || timeout >= interval {
 			return profileErr("Monitoring requires timeout < interval and interval + timeout < TTL.")
-		}
-		if p.Monitoring.Thresholds != nil {
-			for _, f := range []*float64{p.Monitoring.Thresholds.RTTMs, p.Monitoring.Thresholds.JitterMs, p.Monitoring.Thresholds.LossPct} {
-				if f != nil && (math.IsNaN(*f) || math.IsInf(*f, 0)) {
-					return profileErr("Monitoring thresholds must be finite.")
-				}
-			}
 		}
 		for _, pr := range p.Monitoring.Probes {
 			if _, ok := siteMap[pr.SiteID]; !ok {

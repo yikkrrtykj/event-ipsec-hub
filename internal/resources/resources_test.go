@@ -23,25 +23,21 @@ func (f *fakeHost) Probe() (map[string]string, error)                           
 func (f *fakeHost) Command(string, []string, []byte, []int, time.Duration, bool) (string, error) {
 	return "", nil
 }
-func (f *fakeHost) JSON(string, ...string) (any, error)              { return nil, nil }
-func (f *fakeHost) IP(...string) ([]map[string]any, error)           { return nil, nil }
-func (f *fakeHost) Service(string, string) (string, error)           { return "", nil }
-func (f *fakeHost) VICINames() (map[string]struct{}, error)          { return nil, nil }
-func (f *fakeHost) PackageState() (map[string]host.PackageInfo, error) { return nil, nil }
-func (f *fakeHost) APTPlan() (map[string]string, error)              { return nil, nil }
-func (f *fakeHost) IKEPorts() (string, error)                        { return "", nil }
-func (f *fakeHost) VICIListeners() ([]string, error)                 { return nil, nil }
-func (f *fakeHost) AssertNoStarter() error                           { return nil }
-func (f *fakeHost) AssertNoOtherIKE() error                          { return nil }
-func (f *fakeHost) AssertIdleIKE() error                             { return nil }
-func (f *fakeHost) AssertExclusiveIKE(map[string]struct{}) error     { return nil }
-func (f *fakeHost) AssertDaemon(map[string]struct{}) (int, error)    { return 1, nil }
-func (f *fakeHost) AssertPrivateDaemon(int) error                    { return nil }
+func (f *fakeHost) IP(...string) ([]map[string]any, error)                      { return nil, nil }
+func (f *fakeHost) Service(string, string) (string, error)                      { return "", nil }
+func (f *fakeHost) ServiceProps(string, ...string) (map[string]string, error)   { return nil, nil }
+func (f *fakeHost) PackageState() (map[string]host.PackageInfo, error)          { return nil, nil }
+func (f *fakeHost) APTPlan() (map[string]string, error)                         { return nil, nil }
+func (f *fakeHost) VICIListeners() ([]string, error)                            { return nil, nil }
+func (f *fakeHost) AssertNoOtherIKE() error                                     { return nil }
+func (f *fakeHost) AssertIdleIKE() error                                        { return nil }
+func (f *fakeHost) AssertExclusiveIKE(map[string]struct{}) error                { return nil }
+func (f *fakeHost) AssertDaemon(map[string]struct{}) (int, error)               { return 1, nil }
+func (f *fakeHost) AssertPrivateDaemon(int) error                               { return nil }
 func (f *fakeHost) CheckPaths(*manifest.DeploymentManifest, []map[string]any, map[host.RouteKey]struct{}, []map[string]any, map[string]struct{}, map[host.RuleKey]struct{}) error {
 	return nil
 }
 func (f *fakeHost) CheckFirewall([]map[string]any) error { return nil }
-func (f *fakeHost) IPv4Setting(string) (string, error)   { return "1", nil }
 
 func (f *fakeHost) Routing(permitted map[host.RuleKey]struct{}) ([]map[string]any, []map[string]any, []map[string]any, error) {
 	if f.returnEmpty {
@@ -151,10 +147,7 @@ func TestVerifyAcceptsMultiOBRouteBasedPerPairDualISP(t *testing.T) {
 	if err != nil {
 		t.Fatalf("load profile: %v", err)
 	}
-	m, err := manifest.BuildManifest(p)
-	if err != nil {
-		t.Fatalf("BuildManifest: %v", err)
-	}
+	m := manifest.BuildManifest(p)
 	fh := &fakeHost{manifest: m}
 	mgr := NewManager(fh, "tok", []*manifest.DeploymentManifest{m})
 	sha, err := mgr.Verify(m, map[string]string{"ok": "1"}, "", nil)

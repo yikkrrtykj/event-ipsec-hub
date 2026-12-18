@@ -4,11 +4,15 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"net"
 	"time"
 )
 
-const DefaultSocketPath = "/run/ipsecvpn/agent.sock"
+const (
+	DefaultSocketPath = "/run/ipsecvpn/agent.sock"
+	maxRPCBytes       = 2 << 20
+)
 
 // Request is a strictly typed control request sent from unprivileged `web` to root `agent`.
 // Designing this as a clean JSON-RPC envelope lets future multi-Hub deployments swap only the
@@ -29,33 +33,22 @@ type Response struct {
 
 // Well-known privileged agent RPC methods.
 const (
-	MethodPing            = "agent.ping"
-	MethodStatus          = "hub.status"
-	MethodCheckHost       = "hub.check"
-	MethodApplyProfile    = "hub.apply"
-	MethodRollback        = "hub.rollback"
+	MethodPing              = "agent.ping"
+	MethodApplyProfile      = "hub.apply"
 	MethodReconnect         = "hub.reconnect"
 	MethodRekey             = "hub.rekey"
 	MethodTunnelDiagnostics = "hub.tunnel_diagnostics"
 	MethodProbePing         = "hub.probe_ping"
 	MethodWriteSecret       = "secret.write"
-	MethodReadSecretAudit = "secret.read_for_export"
-	MethodFailoverGate     = "failover.gate"
-	MethodSyncAllowlist    = "firewall.sync_web_allowlist"
-	MethodSaveAlertChannel = "alert.save_channel"
-	MethodTestAlertChannel = "alert.test_channel"
-	MethodNotifyFailover   = "alert.notify_failover"
+	MethodReadSecretAudit   = "secret.read_for_export"
+	MethodFailoverGate      = "failover.gate"
+	MethodSaveAlertChannel  = "alert.save_channel"
+	MethodTestAlertChannel  = "alert.test_channel"
+	MethodNotifyFailover    = "alert.notify_failover"
 )
 
 type ApplyParams struct {
 	YAMLContent string `json:"yaml_content"`
-	Confirmed   bool   `json:"confirmed"`
-	Maintenance bool   `json:"maintenance"`
-	Operator    string `json:"operator"`
-}
-
-type RollbackParams struct {
-	BackupID    string `json:"backup_id"`
 	Confirmed   bool   `json:"confirmed"`
 	Maintenance bool   `json:"maintenance"`
 	Operator    string `json:"operator"`
@@ -99,11 +92,6 @@ type ReadSecretAuditParams struct {
 type FailoverGateParams struct {
 	Locked   bool   `json:"locked"`
 	Operator string `json:"operator"`
-}
-
-type SyncAllowlistParams struct {
-	Port  int      `json:"port"`
-	CIDRs []string `json:"cidrs"`
 }
 
 type SaveAlertChannelParams struct {
@@ -185,7 +173,7 @@ func (c *DialClient) Call(ctx context.Context, method string, params any, out an
 	}
 
 	var resp Response
-	if err := json.NewDecoder(conn).Decode(&resp); err != nil {
+	if err := json.NewDecoder(io.LimitReader(conn, maxRPCBytes)).Decode(&resp); err != nil {
 		return err
 	}
 	if !resp.OK {
@@ -205,7 +193,7 @@ func ServeConn(ctx context.Context, conn net.Conn, handler Handler) {
 	defer conn.Close()
 	_ = conn.SetDeadline(time.Now().Add(60 * time.Second))
 	var req Request
-	if err := json.NewDecoder(conn).Decode(&req); err != nil {
+	if err := json.NewDecoder(io.LimitReader(conn, maxRPCBytes)).Decode(&req); err != nil {
 		_ = json.NewEncoder(conn).Encode(Response{OK: false, Error: "invalid RPC request"})
 		return
 	}

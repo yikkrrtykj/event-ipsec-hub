@@ -65,64 +65,42 @@ const (
 	verdictUnknown
 )
 
+func evalState(val int, thresh float64) ruleVerdict {
+	if val == telemetry.StateUnknown {
+		return verdictUnknown
+	}
+	if float64(val) < thresh {
+		return verdictFiring
+	}
+	return verdictHealthy
+}
+
+func evalMin(known bool, val, thresh float64) ruleVerdict {
+	if !known {
+		return verdictUnknown
+	}
+	if val >= thresh {
+		return verdictFiring
+	}
+	return verdictHealthy
+}
+
 func evalMetric(rule storage.AlertRule, s storage.MetricSample) ruleVerdict {
 	switch rule.Metric {
 	case "l2_ike_state":
-		if s.L2IKEState == telemetry.StateUnknown {
-			return verdictUnknown
-		}
-		if float64(s.L2IKEState) < rule.Threshold {
-			return verdictFiring
-		}
-		return verdictHealthy
+		return evalState(s.L2IKEState, rule.Threshold)
 	case "l2_child_state":
-		if s.L2ChildState == telemetry.StateUnknown {
-			return verdictUnknown
-		}
-		if float64(s.L2ChildState) < rule.Threshold {
-			return verdictFiring
-		}
-		return verdictHealthy
+		return evalState(s.L2ChildState, rule.Threshold)
 	case "l4_udp_state":
-		if s.L4UDPState == telemetry.StateUnknown {
-			return verdictUnknown
-		}
-		if float64(s.L4UDPState) < rule.Threshold {
-			return verdictFiring
-		}
-		return verdictHealthy
+		return evalState(s.L4UDPState, rule.Threshold)
 	case "l1_outer_loss":
-		if s.L1Mode != "icmp" || s.L1OuterState == telemetry.StateUnknown {
-			return verdictUnknown
-		}
-		if s.L1OuterLoss >= rule.Threshold {
-			return verdictFiring
-		}
-		return verdictHealthy
+		return evalMin(s.L1Mode == "icmp" && s.L1OuterState != telemetry.StateUnknown, s.L1OuterLoss, rule.Threshold)
 	case "l4_udp_loss":
-		if s.L4UDPState == telemetry.StateUnknown {
-			return verdictUnknown
-		}
-		if s.L4UDPLoss >= rule.Threshold {
-			return verdictFiring
-		}
-		return verdictHealthy
+		return evalMin(s.L4UDPState != telemetry.StateUnknown, s.L4UDPLoss, rule.Threshold)
 	case "l3_xfrm_err_delta":
-		if s.L2ChildState == telemetry.StateUnknown {
-			return verdictUnknown
-		}
-		if float64(s.L3XFRMErrDelta) >= rule.Threshold {
-			return verdictFiring
-		}
-		return verdictHealthy
+		return evalMin(s.L2ChildState != telemetry.StateUnknown, float64(s.L3XFRMErrDelta), rule.Threshold)
 	case "l2_rekeys_10m":
-		if s.L2IKEState == telemetry.StateUnknown {
-			return verdictUnknown
-		}
-		if float64(s.L2Rekeys10m) >= rule.Threshold {
-			return verdictFiring
-		}
-		return verdictHealthy
+		return evalMin(s.L2IKEState != telemetry.StateUnknown, float64(s.L2Rekeys10m), rule.Threshold)
 	default:
 		return verdictUnknown
 	}
@@ -133,33 +111,24 @@ func (e *Engine) Evaluate(ctx context.Context, rules []storage.AlertRule, sample
 	if now.IsZero() {
 		now = time.Now().UTC()
 	}
-	e.mu.Lock()
-	defer e.mu.Unlock()
-
 	nowMs := now.UnixMilli()
-	var emitted []storage.AlertHistoryRecord
-	for _, rule := range rules {
-		if !rule.Enabled {
-			continue
-		}
-		if rule.SilencedUntilMs > nowMs {
-			continue
-		}
-		fp := fmt.Sprintf("%s/%s/%s", rule.Name, sample.SiteID, e.source)
-		st := e.state[fp]
-		verdict := evalMetric(rule, sample)
 
-		switch verdict {
+	e.mu.Lock()
+	sender, store, source := e.sender, e.store, e.source
+	var pending []storage.AlertHistoryRecord
+	for _, rule := range rules {
+		if !rule.Enabled || rule.SilencedUntilMs > nowMs {
+			continue
+		}
+		fp := fmt.Sprintf("%s/%s/%s", rule.Name, sample.SiteID, source)
+		st := e.state[fp]
+		switch evalMetric(rule, sample) {
 		case verdictFiring:
 			if st == nil {
 				st = &firingState{Active: true, StartedAt: now}
 				e.state[fp] = st
 			} else if st.Active && !st.Unavailable {
-				cooldown := time.Duration(rule.CooldownSeconds) * time.Second
-				if cooldown > 0 && now.Sub(st.LastSentAt) < cooldown {
-					continue
-				}
-				// Already firing and still firing: avoid duplicate noise unless re-escalated.
+				// Already firing and still firing: avoid duplicate noise.
 				continue
 			} else {
 				st.Active = true
@@ -168,81 +137,81 @@ func (e *Engine) Evaluate(ctx context.Context, rules []storage.AlertRule, sample
 					st.StartedAt = now
 				}
 			}
-			rec := e.dispatch(ctx, fp, rule.Name, "FIRING", rule.Severity, sample, diag, now, now.Sub(st.StartedAt))
 			st.LastSentAt = now
-			emitted = append(emitted, rec)
+			pending = append(pending, buildHistoryRecord(source, fp, rule.Name, "FIRING", rule.Severity, sample, diag, now, now.Sub(st.StartedAt)))
 
 		case verdictUnknown:
 			// Anti-false-recovery invariant: UNKNOWN must NEVER trigger RECOVERED!
 			if st != nil && st.Active && !st.Unavailable {
 				st.Unavailable = true
-				rec := e.dispatch(ctx, fp, rule.Name, "DATA_UNAVAILABLE", "warning", sample, diag, now, now.Sub(st.StartedAt))
 				st.LastSentAt = now
-				emitted = append(emitted, rec)
+				pending = append(pending, buildHistoryRecord(source, fp, rule.Name, "DATA_UNAVAILABLE", "warning", sample, diag, now, now.Sub(st.StartedAt)))
 			}
 
 		case verdictHealthy:
 			if st != nil && st.Active {
 				dur := now.Sub(st.StartedAt)
 				delete(e.state, fp)
-				rec := e.dispatch(ctx, fp, rule.Name, "RECOVERED", "info", sample, diag, now, dur)
-				emitted = append(emitted, rec)
+				pending = append(pending, buildHistoryRecord(source, fp, rule.Name, "RECOVERED", "info", sample, diag, now, dur))
 			}
 		}
 	}
-	return emitted
+	e.mu.Unlock()
+
+	for i := range pending {
+		rec := &pending[i]
+		if sender != nil {
+			if err := sender.Send(ctx, *rec); err != nil {
+				rec.Delivered = false
+				rec.Error = err.Error()
+			} else {
+				rec.Delivered = true
+			}
+		}
+		if store != nil {
+			_ = store.RecordAlert(*rec)
+			_ = store.InsertTimelineEvent(storage.TimelineEvent{
+				TsMs:      nowMs,
+				Layer:     "ALERT",
+				Category:  rec.Status + "_" + rec.AlertName,
+				Severity:  rec.Severity,
+				SiteID:    sample.SiteID,
+				Source:    source,
+				Title:     fmt.Sprintf("%s %s (%s)", rec.Status, rec.AlertName, diag.Code),
+				RootCause: diag.Code,
+			})
+		}
+	}
+	return pending
 }
 
-func (e *Engine) dispatch(ctx context.Context, fp, alertName, status, severity string, s storage.MetricSample, diag telemetry.DiagnosisResult, now time.Time, dur time.Duration) storage.AlertHistoryRecord {
-	cst := time.FixedZone("Asia/Shanghai", 8*3600)
+func buildHistoryRecord(source, fp, alertName, status, severity string, s storage.MetricSample, diag telemetry.DiagnosisResult, now time.Time, dur time.Duration) storage.AlertHistoryRecord {
 	msg := fmt.Sprintf(
 		"[%s] %s %s\n来源: %s | 赛事: %s | Hub: %s | 站点: %s\n时间: %s UTC / %s Asia/Shanghai\n持续: %d 秒\n根因定界: %s — %s",
 		strings.ToUpper(severity),
 		status,
 		alertName,
-		e.source,
+		source,
 		nonEmpty(s.EventID, "-"),
 		nonEmpty(s.HubID, "-"),
 		nonEmpty(s.SiteID, "-"),
 		now.UTC().Format(time.RFC3339),
-		now.In(cst).Format(time.RFC3339),
+		now.In(beijingTZ).Format(time.RFC3339),
 		max(0, int(dur.Seconds())),
 		diag.Code,
 		diag.SummaryZH,
 	)
-	rec := storage.AlertHistoryRecord{
+	return storage.AlertHistoryRecord{
 		TsMs:        now.UnixMilli(),
 		Fingerprint: fp,
 		AlertName:   alertName,
 		Status:      status,
 		Severity:    severity,
-		Source:      e.source,
+		Source:      source,
 		SiteID:      s.SiteID,
 		RootCause:   diag.Code,
 		Message:     msg,
 	}
-	if e.sender != nil {
-		if err := e.sender.Send(ctx, rec); err != nil {
-			rec.Delivered = false
-			rec.Error = err.Error()
-		} else {
-			rec.Delivered = true
-		}
-	}
-	if e.store != nil {
-		_ = e.store.RecordAlert(rec)
-		_ = e.store.InsertTimelineEvent(storage.TimelineEvent{
-			TsMs:      now.UnixMilli(),
-			Layer:     "ALERT",
-			Category:  status + "_" + alertName,
-			Severity:  severity,
-			SiteID:    s.SiteID,
-			Source:    e.source,
-			Title:     fmt.Sprintf("%s %s (%s)", status, alertName, diag.Code),
-			RootCause: diag.Code,
-		})
-	}
-	return rec
 }
 
 func nonEmpty(s, fallback string) string {

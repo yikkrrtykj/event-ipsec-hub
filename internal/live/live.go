@@ -3,7 +3,8 @@ package live
 import (
 	"context"
 	"fmt"
-	"sort"
+	"maps"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -66,11 +67,17 @@ func ManifestFromActive(active *ActiveRecord) (*manifest.DeploymentManifest, *pr
 	if err != nil {
 		return nil, nil, secureio.Stop("The persisted active profile is invalid.")
 	}
-	m, err := manifest.BuildManifest(p)
-	if err != nil {
-		return nil, nil, err
+	return manifest.BuildManifest(p), p, nil
+}
+
+func LinkNames(m *manifest.DeploymentManifest) map[string]struct{} {
+	out := make(map[string]struct{})
+	if m != nil {
+		for _, l := range m.Links {
+			out[l.Name()] = struct{}{}
+		}
 	}
-	return m, p, nil
+	return out
 }
 
 func OwnedResources(h host.Runner, inst *installer.Record, active *ActiveRecord) (*manifest.DeploymentManifest, *sa.Snapshot, int, error) {
@@ -79,13 +86,7 @@ func OwnedResources(h host.Runner, inst *installer.Record, active *ActiveRecord)
 		return nil, nil, 0, err
 	}
 	mgr := resources.NewManager(h, inst.Token, []*manifest.DeploymentManifest{m})
-	permitted := make(map[string]struct{})
-	if m != nil {
-		for _, l := range m.Links {
-			permitted[l.Name()] = struct{}{}
-		}
-	}
-	pid, err := h.AssertDaemon(permitted)
+	pid, err := h.AssertDaemon(LinkNames(m))
 	if err != nil {
 		return nil, nil, 0, err
 	}
@@ -366,40 +367,32 @@ func rekeySingle(pid int, link manifest.Link, kind string, previous uint64) (uin
 }
 
 func RekeyLink(h host.Runner, m *manifest.DeploymentManifest, pid int, link manifest.Link, old *sa.Ike, kind string) (*sa.Ike, error) {
+	type target struct {
+		name string
+		uid  uint64
+	}
+	var targets []target
 	if kind == "child" && len(old.Children) > 1 {
-		expectedNew := make(map[string]uint64, len(old.Children))
 		for _, nc := range old.Children {
-			_, newID, err := rekeySingle(pid, link, "child", nc.Child.UniqueID)
-			if err != nil {
-				return nil, err
-			}
-			expectedNew[nc.Name] = newID
+			targets = append(targets, target{name: nc.Name, uid: nc.Child.UniqueID})
 		}
-		snap, err := sa.Inventory(h, m, pid, 10, 700*time.Millisecond)
+	} else {
+		uid := old.UniqueID
+		if kind == "child" {
+			uid = old.Child.UniqueID
+		}
+		targets = append(targets, target{uid: uid})
+	}
+
+	expectedNew := make(map[string]uint64, len(targets))
+	for _, t := range targets {
+		_, newID, err := rekeySingle(pid, link, kind, t.uid)
 		if err != nil {
 			return nil, err
 		}
-		cur := snap.Get(link.Name())
-		if cur == nil || cur.Child == nil {
-			return nil, secureio.StopWithReason("SA_TRANSITION", "No stable CHILD was observed after rekey.")
-		}
-		cmap := cur.ChildMap()
-		for cName, newID := range expectedNew {
-			if c, ok := cmap[cName]; !ok || c.UniqueID != newID {
-				return nil, secureio.StopWithReason("SA_TRANSITION", "The new SA did not match the daemon's rekey event.")
-			}
-		}
-		return cur, nil
+		expectedNew[t.name] = newID
 	}
 
-	prev := old.UniqueID
-	if kind == "child" {
-		prev = old.Child.UniqueID
-	}
-	_, newID, err := rekeySingle(pid, link, kind, prev)
-	if err != nil {
-		return nil, err
-	}
 	snap, err := sa.Inventory(h, m, pid, 10, 700*time.Millisecond)
 	if err != nil {
 		return nil, err
@@ -408,14 +401,40 @@ func RekeyLink(h host.Runner, m *manifest.DeploymentManifest, pid int, link mani
 	if cur == nil || cur.Child == nil {
 		return nil, secureio.StopWithReason("SA_TRANSITION", "No stable CHILD was observed after rekey.")
 	}
+	if len(targets) > 1 {
+		cmap := cur.ChildMap()
+		for cName, newID := range expectedNew {
+			if c, ok := cmap[cName]; !ok || c.UniqueID != newID {
+				return nil, secureio.StopWithReason("SA_TRANSITION", "The new SA did not match the daemon's rekey event.")
+			}
+		}
+		return cur, nil
+	}
 	observed := cur.UniqueID
 	if kind == "child" {
 		observed = cur.Child.UniqueID
 	}
-	if observed != newID {
+	if observed != expectedNew[""] {
 		return nil, secureio.StopWithReason("SA_TRANSITION", "The new SA did not match the daemon's rekey event.")
 	}
 	return cur, nil
+}
+
+func terminateIKE(sess *vici.Session, uid uint64, timeout, loglevel string) (bool, error) {
+	req := vici.NewMessage()
+	_ = req.Set("ike-id", strconv.FormatUint(uid, 10))
+	_ = req.Set("force", "yes")
+	_ = req.Set("timeout", timeout)
+	if loglevel != "" {
+		_ = req.Set("loglevel", loglevel)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+	defer cancel()
+	reply, err := sess.Call(ctx, "terminate", req)
+	if err != nil {
+		return false, err
+	}
+	return fmt.Sprint(reply.Get("matches")) == "1", nil
 }
 
 func DrainLinks(h host.Runner, m *manifest.DeploymentManifest, pid int, liveSnap *sa.Snapshot, maxRechecks int) ([]map[string]any, error) {
@@ -454,17 +473,10 @@ func DrainLinks(h host.Runner, m *manifest.DeploymentManifest, pid int, liveSnap
 			matchedAny := false
 			var callErr error
 			for _, uid := range ike.AllUniqueIDs() {
-				req := vici.NewMessage()
-				_ = req.Set("ike-id", strconv.FormatUint(uid, 10))
-				_ = req.Set("force", "yes")
-				_ = req.Set("timeout", "2500")
-				_ = req.Set("loglevel", "0")
-				ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
-				reply, err := sess.Call(ctx, "terminate", req)
-				cancel()
+				matched, err := terminateIKE(sess, uid, "2500", "0")
 				if err != nil {
 					callErr = err
-				} else if fmt.Sprint(reply.Get("matches")) == "1" {
+				} else if matched {
 					matchedAny = true
 				}
 			}
@@ -511,12 +523,8 @@ func sameNamesSlice(snap *sa.Snapshot, names []string) bool {
 	if len(snap.IKES) != len(names) {
 		return false
 	}
-	m := make(map[string]bool, len(names))
-	for _, n := range names {
-		m[n] = true
-	}
 	for _, ike := range snap.IKES {
-		if !m[ike.Name] {
+		if !slices.Contains(names, ike.Name) {
 			return false
 		}
 	}
@@ -533,7 +541,7 @@ func clearConnectingSA(pid int, name string) error {
 	}
 	defer sess.Close()
 	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
-	defer cancel()
+	var pending []uint64
 	for msg, err := range sess.CallStreaming(ctx, "list-sas", "list-sa", nil) {
 		if err != nil {
 			break
@@ -542,13 +550,13 @@ func clearConnectingSA(pid int, name string) error {
 		row, ok := ev[name].(map[string]any)
 		if ok && fmt.Sprint(row["state"]) != "ESTABLISHED" {
 			if uid, err := strconv.ParseUint(fmt.Sprint(row["uniqueid"]), 10, 64); err == nil {
-				req := vici.NewMessage()
-				_ = req.Set("ike-id", strconv.FormatUint(uid, 10))
-				_ = req.Set("force", "yes")
-				_ = req.Set("timeout", "2500")
-				_, _ = sess.Call(ctx, "terminate", req)
+				pending = append(pending, uid)
 			}
 		}
+	}
+	cancel()
+	for _, uid := range pending {
+		_, _ = terminateIKE(sess, uid, "2500", "")
 	}
 	return nil
 }
@@ -704,7 +712,7 @@ func ConfigureScoped(h host.Runner, pid int, candidates []*manifest.DeploymentMa
 	}
 
 	// Unload existing project conns cleanly so removed children clear and start_action=start fires uniformly.
-	sort.Strings(conns)
+	slices.Sort(conns)
 	for _, name := range conns {
 		req := vici.NewMessage()
 		_ = req.Set("name", name)
@@ -712,7 +720,7 @@ func ConfigureScoped(h host.Runner, pid int, candidates []*manifest.DeploymentMa
 			return secureio.StopWithReason("VICI_REJECTED", "Failed to unload existing connection.")
 		}
 	}
-	sort.Strings(shared)
+	slices.Sort(shared)
 	for _, s := range shared {
 		if _, keep := desired[strings.TrimPrefix(s, "ike-")]; !keep {
 			req := vici.NewMessage()
@@ -723,12 +731,7 @@ func ConfigureScoped(h host.Runner, pid int, candidates []*manifest.DeploymentMa
 		}
 	}
 
-	desiredNames := make([]string, 0, len(desired))
-	for n := range desired {
-		desiredNames = append(desiredNames, n)
-	}
-	sort.Strings(desiredNames)
-	for _, name := range desiredNames {
+	for _, name := range slices.Sorted(maps.Keys(desired)) {
 		link := desired[name]
 		shMsg := vici.NewMessage()
 		_ = shMsg.Set("id", "ike-"+name)

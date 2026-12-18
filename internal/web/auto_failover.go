@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"strings"
 	"time"
 
@@ -18,6 +19,8 @@ const (
 	backupRTTMarginMs    = 30.0
 	backupJitterMarginMs = 15.0
 )
+
+var qualitySeverityRank = map[string]int{"loss": 3, "rtt": 2, "jitter": 1}
 
 type linkQualityEval struct {
 	Degraded  bool
@@ -59,19 +62,6 @@ func siteEffectiveMetrics(site PeerSiteSummary) (lossPct, rttMs, jitterMs float6
 
 func evaluateSoftDegradation(payload PeerStatusPayload, pol AutoFailoverPolicy) linkQualityEval {
 	var worst linkQualityEval
-	severityRank := func(metric string) int {
-		switch metric {
-		case "loss":
-			return 3
-		case "rtt":
-			return 2
-		case "jitter":
-			return 1
-		default:
-			return 0
-		}
-	}
-
 	for _, site := range payload.Sites {
 		lossPct, rttMs, jitterMs, hasLoss, hasRTT, hasJitter := siteEffectiveMetrics(site)
 		var cand linkQualityEval
@@ -82,14 +72,9 @@ func evaluateSoftDegradation(payload PeerStatusPayload, pol AutoFailoverPolicy) 
 				rc = telemetry.CauseISPOuterDegraded
 			}
 			cand = linkQualityEval{
-				Degraded:  true,
-				WorstSite: site.SiteID,
-				Metric:    "loss",
-				LossPct:   lossPct,
-				RTTMs:     rttMs,
-				JitterMs:  jitterMs,
-				RootCause: rc,
-				Reason:    fmt.Sprintf("auto_failover: soft degradation on %s (loss %.1f%% >= %.1f%%)", site.SiteID, lossPct, pol.MaxLossPct),
+				Degraded: true, WorstSite: site.SiteID, Metric: "loss",
+				LossPct: lossPct, RTTMs: rttMs, JitterMs: jitterMs, RootCause: rc,
+				Reason: fmt.Sprintf("auto_failover: soft degradation on %s (loss %.1f%% >= %.1f%%)", site.SiteID, lossPct, pol.MaxLossPct),
 			}
 		case hasRTT && rttMs >= pol.MaxRTTMs:
 			rc := telemetry.CauseTunnelLatencyJitter
@@ -97,35 +82,24 @@ func evaluateSoftDegradation(payload PeerStatusPayload, pol AutoFailoverPolicy) 
 				rc = telemetry.CauseISPOuterDegraded
 			}
 			cand = linkQualityEval{
-				Degraded:  true,
-				WorstSite: site.SiteID,
-				Metric:    "rtt",
-				LossPct:   lossPct,
-				RTTMs:     rttMs,
-				JitterMs:  jitterMs,
-				RootCause: rc,
-				Reason:    fmt.Sprintf("auto_failover: soft degradation on %s (rtt %.1fms >= %.0fms)", site.SiteID, rttMs, pol.MaxRTTMs),
+				Degraded: true, WorstSite: site.SiteID, Metric: "rtt",
+				LossPct: lossPct, RTTMs: rttMs, JitterMs: jitterMs, RootCause: rc,
+				Reason: fmt.Sprintf("auto_failover: soft degradation on %s (rtt %.1fms >= %.0fms)", site.SiteID, rttMs, pol.MaxRTTMs),
 			}
 		case hasJitter && jitterMs >= pol.MaxJitterMs:
 			cand = linkQualityEval{
-				Degraded:  true,
-				WorstSite: site.SiteID,
-				Metric:    "jitter",
-				LossPct:   lossPct,
-				RTTMs:     rttMs,
-				JitterMs:  jitterMs,
-				RootCause: telemetry.CauseTunnelLatencyJitter,
-				Reason:    fmt.Sprintf("auto_failover: soft degradation on %s (jitter %.1fms >= %.0fms)", site.SiteID, jitterMs, pol.MaxJitterMs),
+				Degraded: true, WorstSite: site.SiteID, Metric: "jitter",
+				LossPct: lossPct, RTTMs: rttMs, JitterMs: jitterMs, RootCause: telemetry.CauseTunnelLatencyJitter,
+				Reason: fmt.Sprintf("auto_failover: soft degradation on %s (jitter %.1fms >= %.0fms)", site.SiteID, jitterMs, pol.MaxJitterMs),
 			}
 		}
 		if !cand.Degraded {
 			continue
 		}
-		if !worst.Degraded ||
-			severityRank(cand.Metric) > severityRank(worst.Metric) ||
-			(cand.Metric == worst.Metric && ((cand.Metric == "loss" && cand.LossPct > worst.LossPct) ||
-				(cand.Metric == "rtt" && cand.RTTMs > worst.RTTMs) ||
-				(cand.Metric == "jitter" && cand.JitterMs > worst.JitterMs))) {
+		cr, wr := qualitySeverityRank[cand.Metric], qualitySeverityRank[worst.Metric]
+		if !worst.Degraded || cr > wr || (cr == wr && ((cand.Metric == "loss" && cand.LossPct > worst.LossPct) ||
+			(cand.Metric == "rtt" && cand.RTTMs > worst.RTTMs) ||
+			(cand.Metric == "jitter" && cand.JitterMs > worst.JitterMs))) {
 			worst = cand
 		}
 	}
@@ -175,26 +149,21 @@ func backupQualityAcceptableForSoftFailover(primaryEval linkQualityEval, backup 
 	return true, ""
 }
 
-func (s *Server) setLastAutoStatus(st map[string]any) {
-	if st == nil {
-		return
-	}
-	s.autoMu.Lock()
-	s.lastAutoStatus = st
-	s.autoMu.Unlock()
-}
-
 func (s *Server) getLastAutoStatus() map[string]any {
 	s.autoMu.RLock()
 	defer s.autoMu.RUnlock()
-	if s.lastAutoStatus == nil {
-		return nil
+	return maps.Clone(s.lastAutoStatus)
+}
+
+func (s *Server) setLastAutoState(st map[string]any, resetSampleTs bool) {
+	s.autoMu.Lock()
+	if st != nil {
+		s.lastAutoStatus = st
 	}
-	cp := make(map[string]any, len(s.lastAutoStatus))
-	for k, v := range s.lastAutoStatus {
-		cp[k] = v
+	if resetSampleTs {
+		s.lastAutoSampleTs = 0
 	}
-	return cp
+	s.autoMu.Unlock()
 }
 
 func (s *Server) currentAutoInterval() time.Duration {
@@ -225,16 +194,48 @@ func (s *Server) runAutoFailoverLoop(ctx context.Context) {
 	}
 }
 
+func (s *Server) recordAutoFailoverOutcome(ctx context.Context, now time.Time, category, auditOp, auditStatus, alertName, rootCause, title, msg string, detail, auditDetail map[string]any) {
+	detBytes, _ := json.Marshal(detail)
+	_ = s.store.InsertTimelineEvent(storage.TimelineEvent{
+		TsMs:       now.UnixMilli(),
+		Layer:      "FAILOVER",
+		Category:   category,
+		Severity:   "critical",
+		Source:     "self_hosted_hub",
+		Title:      title,
+		DetailJSON: string(detBytes),
+		RootCause:  rootCause,
+	})
+	_ = s.store.RecordAudit("auto_failover", "127.0.0.1", auditOp, "hub", auditStatus, auditDetail)
+	if s.agent != nil {
+		var nOut map[string]any
+		_ = s.agent.Call(ctx, rpc.MethodNotifyFailover, rpc.NotifyFailoverParams{
+			AlertName: alertName,
+			Severity:  "critical",
+			RootCause: rootCause,
+			Message:   msg,
+		}, &nOut)
+	}
+}
+
 func (s *Server) runAutoFailoverOnce(ctx context.Context, now time.Time) (map[string]any, error) {
+	nowMs := now.UnixMilli()
+	skip := func(action string, resetTs bool, extra ...any) (map[string]any, error) {
+		res := map[string]any{"action": action, "checked_at_ms": nowMs}
+		for i := 0; i+1 < len(extra); i += 2 {
+			res[fmt.Sprint(extra[i])] = extra[i+1]
+		}
+		s.setLastAutoState(res, resetTs)
+		return res, nil
+	}
+
 	peerCfg, err := s.loadPeerHubConfig()
 	if err != nil {
 		return nil, err
 	}
 	pol := effectiveAutoFailoverPolicy(peerCfg)
 	if !pol.Enabled || strings.TrimSpace(peerCfg.PeerURL) == "" || len(peerCfg.SharedToken) < 32 {
-		res := map[string]any{"action": "SKIP_DISABLED", "checked_at_ms": now.UnixMilli()}
-		s.setLastAutoStatus(res)
-		return res, nil
+		return skip("SKIP_DISABLED", true)
 	}
 
 	s.failoverMu.Lock()
@@ -244,21 +245,15 @@ func (s *Server) runAutoFailoverOnce(ctx context.Context, now time.Time) (map[st
 		return nil, err
 	}
 	if st.HubRole == "backup" {
-		res := map[string]any{"action": "SKIP_BACKUP_ROLE", "checked_at_ms": now.UnixMilli()}
-		s.setLastAutoStatus(res)
-		return res, nil
+		return skip("SKIP_BACKUP_ROLE", true)
 	}
 	if st.Mode != "PRIMARY_ACTIVE" {
-		res := map[string]any{"action": "SKIP_NOT_PRIMARY_ACTIVE", "mode": st.Mode, "checked_at_ms": now.UnixMilli()}
-		s.setLastAutoStatus(res)
-		return res, nil
+		return skip("SKIP_NOT_PRIMARY_ACTIVE", true, "mode", st.Mode)
 	}
 
 	local := s.buildLocalPeerStatusAt(ctx, now)
 	if local.TotalTunnels == 0 {
-		res := map[string]any{"action": "SKIP_NO_TUNNELS", "checked_at_ms": now.UnixMilli()}
-		s.setLastAutoStatus(res)
-		return res, nil
+		return skip("SKIP_NO_TUNNELS", true)
 	}
 
 	allUnknown := local.AgentOnline
@@ -269,9 +264,19 @@ func (s *Server) runAutoFailoverOnce(ctx context.Context, now time.Time) (map[st
 		}
 	}
 	if allUnknown {
-		res := map[string]any{"action": "SKIP_UNVERIFIED", "checked_at_ms": now.UnixMilli()}
-		s.setLastAutoStatus(res)
-		return res, nil
+		return skip("SKIP_UNVERIFIED", false)
+	}
+
+	if local.AgentOnline && local.LatestSampleTsMs > 0 {
+		if nowMs-local.LatestSampleTsMs > maxFreshSampleAgeMs {
+			return skip("SKIP_UNVERIFIED", false, "reason", "stale_samples")
+		}
+		s.autoMu.RLock()
+		prevSampleTs := s.lastAutoSampleTs
+		s.autoMu.RUnlock()
+		if local.LatestSampleTsMs == prevSampleTs {
+			return skip("SKIP_NO_NEW_SAMPLE", false, "sample_ts_ms", local.LatestSampleTsMs)
+		}
 	}
 
 	hardDown := !local.AgentOnline || local.OnlineTunnels < local.TotalTunnels
@@ -319,25 +324,32 @@ func (s *Server) runAutoFailoverOnce(ctx context.Context, now time.Time) (map[st
 		}
 	}
 
-	s.failoverMu.Lock()
-	ctrl, err := failover.NewController(s.cfg.FailoverStateFile, pol.Threshold, 180)
-	if err != nil {
-		s.failoverMu.Unlock()
+	var (
+		out         map[string]any
+		newFailures int
+		stateSkip   map[string]any
+	)
+	if err := s.withFailoverCtrl(pol.Threshold, func(ctrl *failover.Controller) error {
+		if ctrl.State.HubRole == "backup" || ctrl.State.Mode != "PRIMARY_ACTIVE" {
+			stateSkip = map[string]any{"action": "SKIP_STATE_CHANGED", "mode": ctrl.State.Mode, "hub_role": ctrl.State.HubRole, "checked_at_ms": nowMs}
+			return nil
+		}
+		var evalErr error
+		out, evalErr = ctrl.Evaluate(primaryHealthy, backupHealthy, float64(now.UnixNano())/1e9, reason)
+		newFailures = ctrl.State.ConsecutivePrimaryFailures
+		return evalErr
+	}); err != nil {
 		return nil, err
 	}
-	if ctrl.State.HubRole == "backup" || ctrl.State.Mode != "PRIMARY_ACTIVE" {
-		mode := ctrl.State.Mode
-		role := ctrl.State.HubRole
-		s.failoverMu.Unlock()
-		res := map[string]any{"action": "SKIP_STATE_CHANGED", "mode": mode, "hub_role": role, "checked_at_ms": now.UnixMilli()}
-		s.setLastAutoStatus(res)
-		return res, nil
+	if stateSkip != nil {
+		s.setLastAutoState(stateSkip, true)
+		return stateSkip, nil
 	}
-	out, err := ctrl.Evaluate(primaryHealthy, backupHealthy, float64(now.UnixNano())/1e9, reason)
-	newFailures := ctrl.State.ConsecutivePrimaryFailures
-	s.failoverMu.Unlock()
-	if err != nil {
-		return nil, err
+
+	if local.LatestSampleTsMs > 0 {
+		s.autoMu.Lock()
+		s.lastAutoSampleTs = local.LatestSampleTsMs
+		s.autoMu.Unlock()
 	}
 
 	action, _ := out["action"].(string)
@@ -349,53 +361,19 @@ func (s *Server) runAutoFailoverOnce(ctx context.Context, now time.Time) (map[st
 
 	switch action {
 	case "SWITCH_TO_BACKUP":
-		if pol.ApplyGate && s.agent != nil {
-			var gate map[string]any
-			if gerr := s.agent.Call(ctx, rpc.MethodFailoverGate, rpc.FailoverGateParams{Locked: true, Operator: "auto_failover"}, &gate); gerr == nil {
-				out["hub_gate"] = gate
-			}
+		if pol.ApplyGate {
+			s.setFailoverGate(ctx, true, "auto_failover", out)
 		}
-		detBytes, _ := json.Marshal(map[string]any{
-			"trigger_kind": triggerKind,
-			"reason":       reason,
-			"wait_sec":     waitSec,
-			"threshold":    pol.Threshold,
-			"interval_sec": pol.IntervalSec,
-			"peer":         peerLabel,
-			"apply_gate":   pol.ApplyGate,
-		})
 		title := fmt.Sprintf("主网关持续异常超 %d 秒，已自动切换并锁定备网关（%s）", waitSec, peerLabel)
 		msg := fmt.Sprintf("主网关断线持续 %d 秒仍未恢复（%s），系统已确认备网关 %s 在线健康并自动切换锁定至备路，需恢复后人工确认回切。", waitSec, reason, peerLabel)
 		if triggerKind == "soft_degraded" {
 			title = fmt.Sprintf("主网关持续严重劣化超 %d 秒，已自动切换并锁定备网关（%s）", waitSec, peerLabel)
 			msg = fmt.Sprintf("主网关链路持续劣化超 %d 秒（%s），系统已核验备网关 %s 质量明显更优并自动切换锁定至备路，需恢复后人工确认回切。", waitSec, reason, peerLabel)
 		}
-		_ = s.store.InsertTimelineEvent(storage.TimelineEvent{
-			TsMs:       now.UnixMilli(),
-			Layer:      "FAILOVER",
-			Category:   "AUTO_FAILOVER_TO_BACKUP",
-			Severity:   "critical",
-			Source:     "self_hosted_hub",
-			Title:      title,
-			DetailJSON: string(detBytes),
-			RootCause:  rootCause,
-		})
-		_ = s.store.RecordAudit("auto_failover", "127.0.0.1", "auto_failover_switch_backup", "hub", "PASS", map[string]any{
-			"trigger_kind": triggerKind,
-			"reason":       reason,
-			"wait_sec":     waitSec,
-			"apply_gate":   pol.ApplyGate,
-			"peer_check":   peerCheck,
-		})
-		if s.agent != nil {
-			var nOut map[string]any
-			_ = s.agent.Call(ctx, rpc.MethodNotifyFailover, rpc.NotifyFailoverParams{
-				AlertName: "AutoFailoverToBackup",
-				Severity:  "critical",
-				RootCause: rootCause,
-				Message:   msg,
-			}, &nOut)
-		}
+		s.recordAutoFailoverOutcome(ctx, now, "AUTO_FAILOVER_TO_BACKUP", "auto_failover_switch_backup", "PASS",
+			"AutoFailoverToBackup", rootCause, title, msg,
+			map[string]any{"trigger_kind": triggerKind, "reason": reason, "wait_sec": waitSec, "threshold": pol.Threshold, "interval_sec": pol.IntervalSec, "peer": peerLabel, "apply_gate": pol.ApplyGate},
+			map[string]any{"trigger_kind": triggerKind, "reason": reason, "wait_sec": waitSec, "apply_gate": pol.ApplyGate, "peer_check": peerCheck})
 
 	case "ALERT_BOTH_UNHEALTHY":
 		peerErr := backupQualityNote
@@ -408,47 +386,20 @@ func (s *Server) runAutoFailoverOnce(ctx context.Context, now time.Time) (map[st
 				peerErr = "unknown"
 			}
 		}
-		detBytes, _ := json.Marshal(map[string]any{
-			"trigger_kind": triggerKind,
-			"reason":       reason,
-			"peer":         peerLabel,
-			"peer_err":     peerErr,
-		})
 		title := fmt.Sprintf("主路超时未恢复且备网关（%s）暂未就绪，已保留本端通道并转人工接管", peerLabel)
 		msg := fmt.Sprintf("主网关断线超时未恢复（%s），且备网关 %s 当前未就绪（%s）；系统未关闭主端通道，请立即人工排查。", reason, peerLabel, peerErr)
 		if triggerKind == "soft_degraded" {
 			title = fmt.Sprintf("主路持续劣化但备网关（%s）质量未显著更优，已保留本端通道并转人工接管", peerLabel)
 			msg = fmt.Sprintf("主网关链路持续劣化（%s），但备网关 %s 未通过质量对比检查（%s）；为避免越切越差，系统已保留主端通道，请立即人工排查。", reason, peerLabel, peerErr)
 		}
-		_ = s.store.InsertTimelineEvent(storage.TimelineEvent{
-			TsMs:       now.UnixMilli(),
-			Layer:      "FAILOVER",
-			Category:   "ALERT_BOTH_UNHEALTHY",
-			Severity:   "critical",
-			Source:     "self_hosted_hub",
-			Title:      title,
-			DetailJSON: string(detBytes),
-			RootCause:  "TUNNEL_BLACKHOLE_OR_ASYMMETRIC",
-		})
-		_ = s.store.RecordAudit("auto_failover", "127.0.0.1", "auto_failover_both_unhealthy", "hub", "STOP", map[string]any{
-			"trigger_kind": triggerKind,
-			"reason":       reason,
-			"peer_err":     peerErr,
-			"peer_check":   peerCheck,
-		})
-		if s.agent != nil {
-			var nOut map[string]any
-			_ = s.agent.Call(ctx, rpc.MethodNotifyFailover, rpc.NotifyFailoverParams{
-				AlertName: "BothPathsUnhealthy",
-				Severity:  "critical",
-				RootCause: "TUNNEL_BLACKHOLE_OR_ASYMMETRIC",
-				Message:   msg,
-			}, &nOut)
-		}
+		s.recordAutoFailoverOutcome(ctx, now, "ALERT_BOTH_UNHEALTHY", "auto_failover_both_unhealthy", "STOP",
+			"BothPathsUnhealthy", telemetry.CauseTunnelBlackholeAsymmetric, title, msg,
+			map[string]any{"trigger_kind": triggerKind, "reason": reason, "peer": peerLabel, "peer_err": peerErr},
+			map[string]any{"trigger_kind": triggerKind, "reason": reason, "peer_err": peerErr, "peer_check": peerCheck})
 	}
 
-	s.setLastAutoStatus(map[string]any{
-		"checked_at_ms":        now.UnixMilli(),
+	s.setLastAutoState(map[string]any{
+		"checked_at_ms":        nowMs,
 		"action":               action,
 		"trigger_kind":         triggerKind,
 		"reason":               reason,
@@ -457,6 +408,6 @@ func (s *Server) runAutoFailoverOnce(ctx context.Context, now time.Time) (map[st
 		"consecutive_failures": newFailures,
 		"threshold":            pol.Threshold,
 		"interval_sec":         pol.IntervalSec,
-	})
+	}, false)
 	return out, nil
 }

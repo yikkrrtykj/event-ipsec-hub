@@ -18,7 +18,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
-	"sort"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -26,13 +26,15 @@ import (
 	"context"
 
 	"github.com/yikkrrtykj/event-ipsec-hub/internal/failover"
-	"github.com/yikkrrtykj/event-ipsec-hub/internal/profile"
-	"github.com/yikkrrtykj/event-ipsec-hub/internal/rpc"
+	"github.com/yikkrrtykj/event-ipsec-hub/internal/secureio"
 	"github.com/yikkrrtykj/event-ipsec-hub/internal/storage"
 	"github.com/yikkrrtykj/event-ipsec-hub/internal/telemetry"
 )
 
-const peerTokenHeader = "X-IPsecVPN-Peer-Token"
+const (
+	peerTokenHeader     = "X-IPsecVPN-Peer-Token"
+	maxFreshSampleAgeMs = int64(90_000)
+)
 
 // PeerHubConfig persists optional dual-hub pairing settings under /var/lib/ipsecvpn-web/peer-hub.json.
 type PeerHubConfig struct {
@@ -65,70 +67,35 @@ type AutoFailoverPolicy struct {
 	MaxJitterMs    float64
 }
 
-func effectiveAutoFailoverPolicy(cfg PeerHubConfig) AutoFailoverPolicy {
-	intervalSec := cfg.AutoFailoverInterval
-	if intervalSec <= 0 {
-		intervalSec = 10
-	} else if intervalSec < 5 {
-		intervalSec = 5
-	} else if intervalSec > 60 {
-		intervalSec = 60
-	}
-	threshold := cfg.AutoFailoverThreshold
-	if threshold <= 0 {
-		threshold = 3
-	} else if threshold < 2 {
-		threshold = 2
-	} else if threshold > 20 {
-		threshold = 20
-	}
-	applyGate := true
-	if cfg.AutoFailoverApplyGate != nil {
-		applyGate = *cfg.AutoFailoverApplyGate
-	}
-	degradeEnabled := true
-	if cfg.AutoFailoverDegradeEnabled != nil {
-		degradeEnabled = *cfg.AutoFailoverDegradeEnabled
-	}
-	maxLoss := cfg.AutoFailoverMaxLossPct
-	if maxLoss <= 0 {
-		maxLoss = 15
-	} else if maxLoss < 5 {
-		maxLoss = 5
-	} else if maxLoss > 80 {
-		maxLoss = 80
-	}
-	maxRTT := cfg.AutoFailoverMaxRTTMs
-	if maxRTT <= 0 {
-		maxRTT = 200
-	} else if maxRTT < 50 {
-		maxRTT = 50
-	} else if maxRTT > 2000 {
-		maxRTT = 2000
-	}
-	maxJitter := cfg.AutoFailoverMaxJitterMs
-	if maxJitter <= 0 {
-		maxJitter = 60
-	} else if maxJitter < 15 {
-		maxJitter = 15
-	} else if maxJitter > 500 {
-		maxJitter = 500
-	}
-	return AutoFailoverPolicy{
-		Enabled:        cfg.Enabled && cfg.AutoFailoverEnabled,
-		IntervalSec:    intervalSec,
-		Threshold:      threshold,
-		ApplyGate:      applyGate,
-		DegradeEnabled: degradeEnabled,
-		MaxLossPct:     maxLoss,
-		MaxRTTMs:       maxRTT,
-		MaxJitterMs:    maxJitter,
-	}
+func (c PeerHubConfig) isConfiguredAndEnabled() bool {
+	return c.Enabled && strings.TrimSpace(c.PeerURL) != "" && len(strings.TrimSpace(c.SharedToken)) >= 32
 }
 
-func effectiveAutoFailover(cfg PeerHubConfig) (enabled bool, intervalSec int, threshold int, applyGate bool) {
-	pol := effectiveAutoFailoverPolicy(cfg)
-	return pol.Enabled, pol.IntervalSec, pol.Threshold, pol.ApplyGate
+func clampDefault[T ~int | ~float64](v, def, minV, maxV T) T {
+	if v <= 0 {
+		return def
+	}
+	return min(max(v, minV), maxV)
+}
+
+func pickOpt[T any](ptr *T, cur T) T {
+	if ptr != nil {
+		return *ptr
+	}
+	return cur
+}
+
+func effectiveAutoFailoverPolicy(cfg PeerHubConfig) AutoFailoverPolicy {
+	return AutoFailoverPolicy{
+		Enabled:        cfg.Enabled && cfg.AutoFailoverEnabled,
+		IntervalSec:    clampDefault(cfg.AutoFailoverInterval, 10, 5, 60),
+		Threshold:      clampDefault(cfg.AutoFailoverThreshold, 3, 2, 20),
+		ApplyGate:      pickOpt(cfg.AutoFailoverApplyGate, true),
+		DegradeEnabled: pickOpt(cfg.AutoFailoverDegradeEnabled, true),
+		MaxLossPct:     clampDefault(cfg.AutoFailoverMaxLossPct, 15, 5, 80),
+		MaxRTTMs:       clampDefault(cfg.AutoFailoverMaxRTTMs, 200, 50, 2000),
+		MaxJitterMs:    clampDefault(cfg.AutoFailoverMaxJitterMs, 60, 15, 500),
+	}
 }
 
 type PeerSiteSummary struct {
@@ -165,6 +132,7 @@ type PeerStatusPayload struct {
 	OnlineTunnels       int               `json:"online_tunnels"`
 	Sites               []PeerSiteSummary `json:"sites"`
 	CheckedAtMs         int64             `json:"checked_at_ms"`
+	LatestSampleTsMs    int64             `json:"-"`
 }
 
 type PeerCheckResult struct {
@@ -204,20 +172,7 @@ func (s *Server) loadPeerHubConfig() (PeerHubConfig, error) {
 }
 
 func (s *Server) savePeerHubConfig(cfg PeerHubConfig) error {
-	p := s.peerHubConfigPath()
-	dir := filepath.Dir(p)
-	if err := os.MkdirAll(dir, 0o750); err != nil {
-		return err
-	}
-	b, err := json.MarshalIndent(cfg, "", "  ")
-	if err != nil {
-		return err
-	}
-	tmp := fmt.Sprintf("%s.tmp.%d", p, time.Now().UnixNano())
-	if err := os.WriteFile(tmp, append(b, '\n'), 0o600); err != nil {
-		return err
-	}
-	return os.Rename(tmp, p)
+	return secureio.WriteJSONAtomic(s.peerHubConfigPath(), cfg, 0o750, 0o600)
 }
 
 func maskToken(tok string) string {
@@ -288,6 +243,13 @@ func normalizeHexSHA256(raw string) (string, error) {
 }
 
 func (s *Server) localCertSHA256() string {
+	s.secMu.RLock()
+	if s.cachedCertFP != "" {
+		fp := s.cachedCertFP
+		s.secMu.RUnlock()
+		return fp
+	}
+	s.secMu.RUnlock()
 	if s.cfg.CertPath == "" {
 		return ""
 	}
@@ -295,14 +257,18 @@ func (s *Server) localCertSHA256() string {
 	if err != nil {
 		return ""
 	}
-	for {
+	for len(raw) > 0 {
 		block, rest := pem.Decode(raw)
 		if block == nil {
 			break
 		}
 		if block.Type == "CERTIFICATE" && len(block.Bytes) > 0 {
 			sum := sha256.Sum256(block.Bytes)
-			return hex.EncodeToString(sum[:])
+			fp := hex.EncodeToString(sum[:])
+			s.secMu.Lock()
+			s.cachedCertFP = fp
+			s.secMu.Unlock()
+			return fp
 		}
 		raw = rest
 	}
@@ -405,22 +371,18 @@ func (s *Server) requirePeerToken(next http.HandlerFunc) http.HandlerFunc {
 	}
 }
 
-func (s *Server) findActiveProfile() (*storage.ProfileRecord, []storage.ProfileRecord) {
-	profiles, _ := s.store.ListProfiles()
-	for i := range profiles {
-		if profiles[i].Active {
-			return &profiles[i], profiles
-		}
+func (s *Server) resolveTargetProfile() *storage.ProfileRecord {
+	if active, err := s.store.GetActiveProfile(); err == nil && active != nil {
+		return active
 	}
-	return nil, profiles
-}
-
-func (s *Server) buildLocalPeerStatus(ctx context.Context) PeerStatusPayload {
-	return s.buildLocalPeerStatusAt(ctx, time.Now())
+	if all, err := s.store.ListProfiles(); err == nil && len(all) > 0 {
+		return &all[0]
+	}
+	return nil
 }
 
 func (s *Server) buildLocalPeerStatusAt(ctx context.Context, now time.Time) PeerStatusPayload {
-	active, _ := s.findActiveProfile()
+	active, _ := s.store.GetActiveProfile()
 	foState, _ := failover.LoadState(s.cfg.FailoverStateFile)
 	hubRole := foState.HubRole
 	if hubRole != "backup" {
@@ -428,9 +390,9 @@ func (s *Server) buildLocalPeerStatusAt(ctx context.Context, now time.Time) Peer
 	}
 
 	nowMs := now.UnixMilli()
-	samples, _ := s.store.QueryMetricSamples("", nowMs-60*60_000, nowMs+1000, 1000)
-	events, _ := s.store.QueryTimelineEvents("", nowMs-60*60_000, nowMs+1000, 50)
-	latestBySite := make(map[string]storage.MetricSample)
+	samples, _ := s.store.LatestMetricSamplesBySite("", nowMs-60*60_000, nowMs+1000)
+	events, _ := s.store.QueryRecentTimelineEvents("", nowMs-60*60_000, nowMs+1000, 50)
+	latestBySite := make(map[string]storage.MetricSample, len(samples))
 	for _, sm := range samples {
 		latestBySite[sm.SiteID] = sm
 	}
@@ -445,7 +407,7 @@ func (s *Server) buildLocalPeerStatusAt(ctx context.Context, now time.Time) Peer
 		activeID = active.ID
 		activeSHA = active.SHA256
 		if strings.TrimSpace(active.YAMLContent) != "" {
-			if parsed, err := profile.ParseProfile([]byte(active.YAMLContent)); err == nil && parsed != nil {
+			if parsed, err := s.parseProfileCached(active.YAMLContent); err == nil && parsed != nil {
 				hubPublicIP = parsed.Hub.PublicEndpoint
 				for _, st := range parsed.Sites {
 					orderedActiveSites = append(orderedActiveSites, st.ID)
@@ -456,18 +418,18 @@ func (s *Server) buildLocalPeerStatusAt(ctx context.Context, now time.Time) Peer
 		}
 	}
 
-	var siteIDs []string
-	if len(orderedActiveSites) > 0 {
-		siteIDs = orderedActiveSites
-	} else {
+	siteIDs := orderedActiveSites
+	if len(siteIDs) == 0 {
 		for sid := range latestBySite {
 			siteIDs = append(siteIDs, sid)
 		}
-		sort.Strings(siteIDs)
+		slices.Sort(siteIDs)
 	}
 
 	sites := make([]PeerSiteSummary, 0, len(siteIDs))
 	onlineTunnels := 0
+	allSamplesFresh := len(siteIDs) > 0
+	var maxSampleTs int64
 	for _, sid := range siteIDs {
 		sm, ok := latestBySite[sid]
 		if !ok {
@@ -482,10 +444,13 @@ func (s *Server) buildLocalPeerStatusAt(ctx context.Context, now time.Time) Peer
 		diag := telemetry.Diagnose(sm, events)
 		ageMs := int64(-1)
 		if ok && sm.TsMs > 0 {
-			ageMs = nowMs - sm.TsMs
-			if ageMs < 0 {
-				ageMs = 0
+			ageMs = max(0, nowMs-sm.TsMs)
+			if sm.TsMs > maxSampleTs {
+				maxSampleTs = sm.TsMs
 			}
+		}
+		if ageMs < 0 || ageMs > maxFreshSampleAgeMs {
+			allSamplesFresh = false
 		}
 		sites = append(sites, PeerSiteSummary{
 			SiteID:            sid,
@@ -510,16 +475,15 @@ func (s *Server) buildLocalPeerStatusAt(ctx context.Context, now time.Time) Peer
 		}
 	}
 
-	agentOK := false
-	if s.agent != nil {
-		var ping map[string]any
-		if err := s.agent.Call(ctx, rpc.MethodPing, nil, &ping); err == nil {
-			agentOK = true
-		}
-	}
+	agentOK := s.isAgentOnline(ctx)
 	collectErr, _, _ := s.store.GetKV("collect_error")
 	totalTunnels := len(sites)
-	healthy := agentOK && foState.Mode != "BACKUP_LOCKED" && totalTunnels > 0 && onlineTunnels == totalTunnels
+	healthy := agentOK &&
+		strings.TrimSpace(collectErr) == "" &&
+		foState.Mode != "BACKUP_LOCKED" &&
+		totalTunnels > 0 &&
+		onlineTunnels == totalTunnels &&
+		allSamplesFresh
 
 	return PeerStatusPayload{
 		Status:              "PASS",
@@ -536,6 +500,7 @@ func (s *Server) buildLocalPeerStatusAt(ctx context.Context, now time.Time) Peer
 		OnlineTunnels:       onlineTunnels,
 		Sites:               sites,
 		CheckedAtMs:         nowMs,
+		LatestSampleTsMs:    maxSampleTs,
 	}
 }
 
@@ -702,62 +667,28 @@ func (s *Server) handlePutPeerHub(w http.ResponseWriter, r *http.Request, sess s
 		return
 	}
 
-	allowInsecure := cur.AllowInsecureTLS
-	if req.AllowInsecureTLS != nil {
-		allowInsecure = *req.AllowInsecureTLS
-	}
-
-	autoEnabled := cur.AutoFailoverEnabled
-	if req.AutoFailoverEnabled != nil {
-		autoEnabled = *req.AutoFailoverEnabled
-	}
-	autoInterval := cur.AutoFailoverInterval
-	if req.AutoFailoverInterval != nil {
-		autoInterval = *req.AutoFailoverInterval
-	}
-	autoThreshold := cur.AutoFailoverThreshold
-	if req.AutoFailoverThreshold != nil {
-		autoThreshold = *req.AutoFailoverThreshold
-	}
-	autoApplyGate := cur.AutoFailoverApplyGate
-	if req.AutoFailoverApplyGate != nil {
-		v := *req.AutoFailoverApplyGate
-		autoApplyGate = &v
-	}
-	autoDegrade := cur.AutoFailoverDegradeEnabled
-	if req.AutoFailoverDegradeEnabled != nil {
-		v := *req.AutoFailoverDegradeEnabled
-		autoDegrade = &v
-	}
-	autoMaxLoss := cur.AutoFailoverMaxLossPct
-	if req.AutoFailoverMaxLossPct != nil {
-		autoMaxLoss = *req.AutoFailoverMaxLossPct
-	}
-	autoMaxRTT := cur.AutoFailoverMaxRTTMs
-	if req.AutoFailoverMaxRTTMs != nil {
-		autoMaxRTT = *req.AutoFailoverMaxRTTMs
-	}
-	autoMaxJitter := cur.AutoFailoverMaxJitterMs
-	if req.AutoFailoverMaxJitterMs != nil {
-		autoMaxJitter = *req.AutoFailoverMaxJitterMs
-	}
-
 	next := PeerHubConfig{
 		Enabled:                    req.Enabled,
 		PeerName:                   strings.TrimSpace(req.PeerName),
 		PeerURL:                    normalizedURL,
 		SharedToken:                token,
-		AllowInsecureTLS:           allowInsecure,
+		AllowInsecureTLS:           pickOpt(req.AllowInsecureTLS, cur.AllowInsecureTLS),
 		PinnedCertSHA256:           pinnedFP,
-		AutoFailoverEnabled:        autoEnabled,
-		AutoFailoverInterval:       autoInterval,
-		AutoFailoverThreshold:      autoThreshold,
-		AutoFailoverApplyGate:      autoApplyGate,
-		AutoFailoverDegradeEnabled: autoDegrade,
-		AutoFailoverMaxLossPct:     autoMaxLoss,
-		AutoFailoverMaxRTTMs:       autoMaxRTT,
-		AutoFailoverMaxJitterMs:    autoMaxJitter,
+		AutoFailoverEnabled:        pickOpt(req.AutoFailoverEnabled, cur.AutoFailoverEnabled),
+		AutoFailoverInterval:       pickOpt(req.AutoFailoverInterval, cur.AutoFailoverInterval),
+		AutoFailoverThreshold:      pickOpt(req.AutoFailoverThreshold, cur.AutoFailoverThreshold),
+		AutoFailoverApplyGate:      req.AutoFailoverApplyGate,
+		AutoFailoverDegradeEnabled: req.AutoFailoverDegradeEnabled,
+		AutoFailoverMaxLossPct:     pickOpt(req.AutoFailoverMaxLossPct, cur.AutoFailoverMaxLossPct),
+		AutoFailoverMaxRTTMs:       pickOpt(req.AutoFailoverMaxRTTMs, cur.AutoFailoverMaxRTTMs),
+		AutoFailoverMaxJitterMs:    pickOpt(req.AutoFailoverMaxJitterMs, cur.AutoFailoverMaxJitterMs),
 		UpdatedAt:                  time.Now().UnixMilli(),
+	}
+	if next.AutoFailoverApplyGate == nil {
+		next.AutoFailoverApplyGate = cur.AutoFailoverApplyGate
+	}
+	if next.AutoFailoverDegradeEnabled == nil {
+		next.AutoFailoverDegradeEnabled = cur.AutoFailoverDegradeEnabled
 	}
 	pol := effectiveAutoFailoverPolicy(next)
 	next.AutoFailoverInterval = pol.IntervalSec
@@ -806,5 +737,5 @@ func (s *Server) handleGetPeerHubStatus(w http.ResponseWriter, r *http.Request, 
 }
 
 func (s *Server) handlePeerSyncStatus(w http.ResponseWriter, r *http.Request) {
-	writeJSONResp(w, http.StatusOK, s.buildLocalPeerStatus(r.Context()))
+	writeJSONResp(w, http.StatusOK, s.buildLocalPeerStatusAt(r.Context(), time.Now()))
 }

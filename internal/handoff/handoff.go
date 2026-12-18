@@ -3,9 +3,9 @@ package handoff
 import (
 	"fmt"
 	"html"
+	"maps"
 	"net/netip"
 	"slices"
-	"sort"
 	"strings"
 
 	"github.com/yikkrrtykj/event-ipsec-hub/internal/manifest"
@@ -58,93 +58,102 @@ func resolveIdentity(val string) wireIdentity {
 	return wireIdentity{Type: "ID_FQDN", Value: val}
 }
 
-func buildConnections(p *profile.Profile) []map[string]any {
-	m, _ := manifest.BuildManifest(p)
-	siteMap := make(map[string]profile.Site, len(p.Sites))
-	for _, s := range p.Sites {
-		siteMap[s.ID] = s
+type connView struct {
+	Link      manifest.Link
+	SiteLink  profile.SiteLink
+	IKEAlg    parsedAlg
+	ESPAlg    parsedAlg
+	Initiator string
+}
+
+func (v connView) toMap(p *profile.Profile) map[string]any {
+	var ikeInteg, espInteg, prio any
+	if v.IKEAlg.Integrity != "" {
+		ikeInteg = v.IKEAlg.Integrity
 	}
+	if v.ESPAlg.Integrity != "" {
+		espInteg = v.ESPAlg.Integrity
+	}
+	if v.SiteLink.RoutePriority != nil {
+		prio = *v.SiteLink.RoutePriority
+	}
+	l := v.Link
+	return map[string]any{
+		"link_id": l.KeyID(),
+		"site_id": l.SiteID,
+		"hub": map[string]any{
+			"id":              p.Hub.ID,
+			"public_endpoint": p.Hub.PublicEndpoint,
+			"ike_identity":    p.Hub.EffectiveIKEIdentity(),
+		},
+		"peer": map[string]any{
+			"id":              l.SiteID,
+			"public_endpoint": l.Peer,
+			"ike_identity":    l.RemoteID,
+		},
+		"xfrm_if_id":             l.IfID,
+		"outer_path":             v.SiteLink.OuterPath,
+		"hub_source":             l.Source,
+		"hub_local_ts":           l.LocalTS,
+		"hub_remote_ts":          l.RemoteTS,
+		"peer_local_ts":          l.RemoteTS,
+		"peer_remote_ts":         l.LocalTS,
+		"selector_mode":          l.SelectorMode,
+		"tunnel_local_cidr":      l.TunnelLocalCIDR,
+		"primary_route_priority": prio,
+		"ike": map[string]any{
+			"version":           l.EffectiveIKEVersion(),
+			"authentication":    "PSK",
+			"psk":               PSKPlaceholder,
+			"proposal":          v.IKEAlg.Proposal,
+			"encryption":        v.IKEAlg.Encryption,
+			"integrity":         ikeInteg,
+			"group":             v.IKEAlg.Group,
+			"prf":               v.IKEAlg.PRF,
+			"lifetime_seconds":  l.IKELifetime,
+			"dpd_delay_seconds": l.DPDDelay,
+			"start_action":      l.StartAction,
+			"dpd_action":        l.DPDAction,
+			"close_action":      l.CloseAction,
+			"initiator":         v.Initiator,
+			"forced_nat_t":      l.EffectiveIKEVersion() == 2,
+		},
+		"child": map[string]any{
+			"mode":              "tunnel",
+			"protocol":          "ESP",
+			"proposal":          v.ESPAlg.Proposal,
+			"encryption":        v.ESPAlg.Encryption,
+			"integrity":         espInteg,
+			"group":             v.ESPAlg.Group,
+			"pfs":               true,
+			"lifetime_seconds":  l.ChildLifetime,
+			"lifetime_kb":       l.ChildLifetimeKB,
+			"hub_rekey_seconds": manifest.ChildRekeySeconds(l.ChildLifetime),
+		},
+	}
+}
+
+func buildConnViews(p *profile.Profile) (*manifest.DeploymentManifest, []connView) {
+	m := manifest.BuildManifest(p)
 	linkMeta := make(map[string]profile.SiteLink, len(p.SiteLinks))
 	for _, sl := range p.SiteLinks {
 		linkMeta[sl.KeyID()] = sl
 	}
-
-	out := make([]map[string]any, 0, len(m.Links))
+	views := make([]connView, 0, len(m.Links))
 	for _, l := range m.Links {
-		sl := linkMeta[l.KeyID()]
-		ikeAlg := parseProposal(l.IKEProposal, true)
-		espAlg := parseProposal(l.ESPProposal, false)
 		initiator := "Explicit Hub initiate, or the authorized site peer."
 		if l.StartAction != "none" || l.DPDAction == "restart" {
 			initiator = "Unattended Hub auto-initiate/reconnect enabled."
 		}
-		var ikeInteg any
-		if ikeAlg.Integrity != "" {
-			ikeInteg = ikeAlg.Integrity
-		}
-		var espInteg any
-		if espAlg.Integrity != "" {
-			espInteg = espAlg.Integrity
-		}
-		var prio any
-		if sl.RoutePriority != nil {
-			prio = *sl.RoutePriority
-		}
-		out = append(out, map[string]any{
-			"link_id": l.KeyID(),
-			"site_id": l.SiteID,
-			"hub": map[string]any{
-				"id":              p.Hub.ID,
-				"public_endpoint": p.Hub.PublicEndpoint,
-				"ike_identity":    p.Hub.EffectiveIKEIdentity(),
-			},
-			"peer": map[string]any{
-				"id":              l.SiteID,
-				"public_endpoint": l.Peer,
-				"ike_identity":    l.RemoteID,
-			},
-			"xfrm_if_id":             l.IfID,
-			"outer_path":             sl.OuterPath,
-			"hub_source":             l.Source,
-			"hub_local_ts":           l.LocalTS,
-			"hub_remote_ts":          l.RemoteTS,
-			"peer_local_ts":          l.RemoteTS,
-			"peer_remote_ts":         l.LocalTS,
-			"selector_mode":          l.SelectorMode,
-			"tunnel_local_cidr":      l.TunnelLocalCIDR,
-			"primary_route_priority": prio,
-			"ike": map[string]any{
-				"version":           l.EffectiveIKEVersion(),
-				"authentication":    "PSK",
-				"psk":               PSKPlaceholder,
-				"proposal":          ikeAlg.Proposal,
-				"encryption":        ikeAlg.Encryption,
-				"integrity":         ikeInteg,
-				"group":             ikeAlg.Group,
-				"prf":               ikeAlg.PRF,
-				"lifetime_seconds":  l.IKELifetime,
-				"dpd_delay_seconds": l.DPDDelay,
-				"start_action":      l.StartAction,
-				"dpd_action":        l.DPDAction,
-				"close_action":      l.CloseAction,
-				"initiator":         initiator,
-				"forced_nat_t":      l.EffectiveIKEVersion() == 2,
-			},
-			"child": map[string]any{
-				"mode":              "tunnel",
-				"protocol":          "ESP",
-				"proposal":          espAlg.Proposal,
-				"encryption":        espAlg.Encryption,
-				"integrity":         espInteg,
-				"group":             espAlg.Group,
-				"pfs":               true,
-				"lifetime_seconds":  l.ChildLifetime,
-				"lifetime_kb":       l.ChildLifetimeKB,
-				"hub_rekey_seconds": manifest.ChildRekeySeconds(l.ChildLifetime),
-			},
+		views = append(views, connView{
+			Link:      l,
+			SiteLink:  linkMeta[l.KeyID()],
+			IKEAlg:    parseProposal(l.IKEProposal, true),
+			ESPAlg:    parseProposal(l.ESPProposal, false),
+			Initiator: initiator,
 		})
 	}
-	return out
+	return m, views
 }
 
 func buildBackupInfo(p *profile.Profile, siteID string) map[string]any {
@@ -166,16 +175,16 @@ func buildBackupInfo(p *profile.Profile, siteID string) map[string]any {
 		support = "unknown"
 	}
 	uncovered := make(map[string][]string)
+	authRemote := profile.AuthorizedRemoteLANsBySite(p)
 	for _, bl := range p.Backup.Links {
-		remote := profile.AuthorizedRemoteLANs(p, bl.SiteID)
 		var missing []string
-		for _, r := range remote {
+		for _, r := range authRemote[bl.SiteID] {
 			if !slices.Contains(bl.RemoteCIDRs, r) {
 				missing = append(missing, r)
 			}
 		}
 		if len(missing) > 0 {
-			sort.Strings(missing)
+			slices.Sort(missing)
 			uncovered[bl.SiteID] = missing
 		}
 	}
@@ -262,39 +271,34 @@ func buildBackupInfo(p *profile.Profile, siteID string) map[string]any {
 
 // BuildPlan produces the read-only JSON topology plan for `ipsecvpn plan`.
 func BuildPlan(p *profile.Profile) map[string]any {
-	conns := buildConnections(p)
-	bySite := make(map[string][]map[string]any)
+	m, views := buildConnViews(p)
+	conns := make([]map[string]any, 0, len(views))
 	routes := make([]map[string]any, 0)
-	outerRoutes := make([]map[string]any, 0, len(conns))
-	for _, c := range conns {
-		sid := c["site_id"].(string)
-		bySite[sid] = append(bySite[sid], c)
-		for _, cidr := range c["hub_remote_ts"].([]string) {
+	outerRoutes := make([]map[string]any, 0, len(views))
+	for _, v := range views {
+		conns = append(conns, v.toMap(p))
+		for _, cidr := range v.Link.RemoteTS {
 			routes = append(routes, map[string]any{
 				"destination": cidr,
-				"xfrm_if_id":  c["xfrm_if_id"],
+				"xfrm_if_id":  v.Link.IfID,
 			})
 		}
-		peer := c["peer"].(map[string]any)
 		outerRoutes = append(outerRoutes, map[string]any{
-			"destination": peer["public_endpoint"].(string) + "/32",
-			"outer_path":  c["outer_path"],
+			"destination": v.Link.Peer + "/32",
+			"outer_path":  v.SiteLink.OuterPath,
 		})
 	}
-	forwardACL := make([]map[string]any, 0)
-	for _, rule := range profile.AuthorizedPairs(p) {
-		for _, src := range bySite[rule.SourceSiteID] {
-			for _, dst := range bySite[rule.TargetSiteID] {
-				forwardACL = append(forwardACL, map[string]any{
-					"from_xfrm_if_id":   src["xfrm_if_id"],
-					"to_xfrm_if_id":     dst["xfrm_if_id"],
-					"source_site_id":    rule.SourceSiteID,
-					"target_site_id":    rule.TargetSiteID,
-					"source_cidrs":      rule.SourceCIDRs,
-					"destination_cidrs": rule.TargetCIDRs,
-				})
-			}
-		}
+	resolvedACL := m.ResolvedForwardRules()
+	forwardACL := make([]map[string]any, 0, len(resolvedACL))
+	for _, r := range resolvedACL {
+		forwardACL = append(forwardACL, map[string]any{
+			"from_xfrm_if_id":   r.Source.IfID,
+			"to_xfrm_if_id":     r.Target.IfID,
+			"source_site_id":    r.Source.SiteID,
+			"target_site_id":    r.Target.SiteID,
+			"source_cidrs":      r.SourceCIDRs,
+			"destination_cidrs": r.DestinationCIDRs,
+		})
 	}
 	backup := buildBackupInfo(p, "")
 	status := "PASS"
@@ -359,8 +363,25 @@ func suggestPeerTunnelCIDR(hubCIDR string) string {
 	return ""
 }
 
-// PeerParameters generates the site-perspective handoff JSON payload.
-func PeerParameters(p *profile.Profile, siteID, template string) (map[string]any, error) {
+type peerContext struct {
+	Profile        *profile.Profile
+	Site           *profile.Site
+	View           connView
+	Template       string
+	HubWire        wireIdentity
+	PeerWire       wireIdentity
+	LocalCIDRs     []string
+	RemoteCIDRs    []string
+	LocalTS        []string
+	RemoteTS       []string
+	RemoteSiteIDs  []string
+	Backup         map[string]any
+	PrimaryUplinks []profile.Uplink
+	ProfileSHA256  string
+	SkipResponse   map[string]any
+}
+
+func buildPeerContext(p *profile.Profile, siteID, template string) (*peerContext, error) {
 	var site *profile.Site
 	for i := range p.Sites {
 		if p.Sites[i].ID == siteID {
@@ -371,23 +392,24 @@ func PeerParameters(p *profile.Profile, siteID, template string) (map[string]any
 	if site == nil {
 		return nil, &profile.ProfileError{Detail: "The requested site ID does not exist in the selected profile."}
 	}
-
 	backup := buildBackupInfo(p, siteID)
 	if s, _ := backup["status"].(string); s == "SKIP" {
-		return map[string]any{
-			"status":     "SKIP",
-			"delivery":   map[string]any{"classification": "NOT_APPLYABLE_CONFIG"},
-			"detail":     "Handoff withheld until both sites have complete backup parameters.",
-			"backup":     backup,
-			"acceptance": map[string]any{"status": "SKIP"},
+		return &peerContext{
+			SkipResponse: map[string]any{
+				"status":     "SKIP",
+				"delivery":   map[string]any{"classification": "NOT_APPLYABLE_CONFIG"},
+				"detail":     "Handoff withheld until both sites have complete backup parameters.",
+				"backup":     backup,
+				"acceptance": map[string]any{"status": "SKIP"},
+			},
 		}, nil
 	}
 
-	conns := buildConnections(p)
-	var conn map[string]any
-	for _, c := range conns {
-		if c["site_id"].(string) == siteID {
-			conn = c
+	_, views := buildConnViews(p)
+	var view connView
+	for _, v := range views {
+		if v.Link.SiteID == siteID {
+			view = v
 			break
 		}
 	}
@@ -405,24 +427,14 @@ func PeerParameters(p *profile.Profile, siteID, template string) (map[string]any
 			remoteSet[rule.TargetSiteID] = struct{}{}
 		}
 	}
-	remoteIDs := make([]string, 0, len(remoteSet))
-	for id := range remoteSet {
-		remoteIDs = append(remoteIDs, id)
-	}
-	sort.Strings(remoteIDs)
 
-	localCIDRs := conn["peer_local_ts"].([]string)
-	remoteCIDRs := conn["peer_remote_ts"].([]string)
-	selectorMode := conn["selector_mode"].(string)
-	localTS := localCIDRs
-	remoteTS := remoteCIDRs
-	if selectorMode == "route_based" {
+	localCIDRs := view.Link.RemoteTS
+	remoteCIDRs := view.Link.LocalTS
+	localTS, remoteTS := localCIDRs, remoteCIDRs
+	if view.Link.SelectorMode == "route_based" {
 		localTS = []string{"0.0.0.0/0"}
 		remoteTS = []string{"0.0.0.0/0"}
 	}
-
-	peer := conn["peer"].(map[string]any)
-	hub := conn["hub"].(map[string]any)
 
 	var primaryUplinks []profile.Uplink
 	for _, u := range site.Uplinks {
@@ -431,13 +443,42 @@ func PeerParameters(p *profile.Profile, siteID, template string) (map[string]any
 		}
 	}
 
+	return &peerContext{
+		Profile:        p,
+		Site:           site,
+		View:           view,
+		Template:       template,
+		HubWire:        resolveIdentity(p.Hub.EffectiveIKEIdentity()),
+		PeerWire:       resolveIdentity(view.Link.RemoteID),
+		LocalCIDRs:     localCIDRs,
+		RemoteCIDRs:    remoteCIDRs,
+		LocalTS:        localTS,
+		RemoteTS:       remoteTS,
+		RemoteSiteIDs:  slices.Sorted(maps.Keys(remoteSet)),
+		Backup:         backup,
+		PrimaryUplinks: primaryUplinks,
+		ProfileSHA256:  profileDigest(p),
+	}, nil
+}
+
+// PeerParameters generates the site-perspective handoff JSON payload.
+func PeerParameters(p *profile.Profile, siteID, template string) (map[string]any, error) {
+	ctx, err := buildPeerContext(p, siteID, template)
+	if err != nil {
+		return nil, err
+	}
+	if ctx.SkipResponse != nil {
+		return ctx.SkipResponse, nil
+	}
+	cm := ctx.View.toMap(p)
+	l := ctx.View.Link
 	return map[string]any{
 		"status":         "PASS",
 		"format_version": "2.0",
-		"template":       template,
+		"template":       ctx.Template,
 		"delivery": map[string]any{
 			"classification": "NOT_APPLYABLE_CONFIG",
-			"profile_sha256": profileDigest(p),
+			"profile_sha256": ctx.ProfileSHA256,
 			"revision_utc":   nil,
 			"signoff": map[string]any{
 				"site_admin":        nil,
@@ -447,56 +488,56 @@ func PeerParameters(p *profile.Profile, siteID, template string) (map[string]any
 			},
 		},
 		"event":    p.Event,
-		"site":     site,
-		"firewall": site.Firewall,
-		"uplinks":  site.Uplinks,
+		"site":     ctx.Site,
+		"firewall": ctx.Site.Firewall,
+		"uplinks":  ctx.Site.Uplinks,
 		"local": map[string]any{
-			"id":              peer["id"],
-			"public_endpoint": peer["public_endpoint"],
-			"ike_identity":    peer["ike_identity"],
-			"id_on_wire":      resolveIdentity(peer["ike_identity"].(string)),
+			"id":              l.SiteID,
+			"public_endpoint": l.Peer,
+			"ike_identity":    l.RemoteID,
+			"id_on_wire":      ctx.PeerWire,
 		},
 		"remote": map[string]any{
-			"id":              hub["id"],
-			"public_endpoint": hub["public_endpoint"],
-			"ike_identity":    hub["ike_identity"],
-			"id_on_wire":      resolveIdentity(hub["ike_identity"].(string)),
+			"id":              p.Hub.ID,
+			"public_endpoint": p.Hub.PublicEndpoint,
+			"ike_identity":    p.Hub.EffectiveIKEIdentity(),
+			"id_on_wire":      ctx.HubWire,
 		},
 		"outer": map[string]any{
 			"site_wan_peer_host_route":           p.Hub.PublicEndpoint + "/32",
-			"site_primary_uplinks":               primaryUplinks,
-			"hub_egress":                         conn["outer_path"],
-			"hub_bind_source":                    conn["hub_source"],
-			"hub_wan_peer_host_route":            site.PublicEndpoint + "/32",
-			"hub_xfrm_if_id":                     conn["xfrm_if_id"],
+			"site_primary_uplinks":               ctx.PrimaryUplinks,
+			"hub_egress":                         ctx.View.SiteLink.OuterPath,
+			"hub_bind_source":                    l.Source,
+			"hub_wan_peer_host_route":            ctx.Site.PublicEndpoint + "/32",
+			"hub_xfrm_if_id":                     l.IfID,
 			"ike_udp_ports":                      []int{500, 4500},
 			"allow_native_esp_only_if_required": true,
 			"status":                             "SKIP",
 		},
-		"ike":               conn["ike"],
-		"child":             conn["child"],
-		"selector_mode":     selectorMode,
-		"tunnel_local_cidr": conn["tunnel_local_cidr"],
-		"local_ts":          localTS,
-		"remote_ts":         remoteTS,
+		"ike":               cm["ike"],
+		"child":             cm["child"],
+		"selector_mode":     l.SelectorMode,
+		"tunnel_local_cidr": l.TunnelLocalCIDR,
+		"local_ts":          ctx.LocalTS,
+		"remote_ts":         ctx.RemoteTS,
 		"allowed_traffic": map[string]any{
-			"remote_site_id":  strings.Join(remoteIDs, ", "),
-			"remote_site_ids": remoteIDs,
-			"local_cidrs":     localCIDRs,
-			"remote_cidrs":    remoteCIDRs,
+			"remote_site_id":  strings.Join(ctx.RemoteSiteIDs, ", "),
+			"remote_site_ids": ctx.RemoteSiteIDs,
+			"local_cidrs":     ctx.LocalCIDRs,
+			"remote_cidrs":    ctx.RemoteCIDRs,
 			"direction":       "bidirectional",
 		},
 		"routing": map[string]any{
-			"destination_cidrs":      remoteCIDRs,
-			"primary_route_priority": conn["primary_route_priority"],
+			"destination_cidrs":      ctx.RemoteCIDRs,
+			"primary_route_priority": cm["primary_route_priority"],
 			"source_nat":             false,
 			"zone_policy": []map[string]any{
-				{"from_zone": "LAN", "to_zone": "VPN", "source": localCIDRs, "destination": remoteCIDRs},
-				{"from_zone": "VPN", "to_zone": "LAN", "source": remoteCIDRs, "destination": localCIDRs},
+				{"from_zone": "LAN", "to_zone": "VPN", "source": ctx.LocalCIDRs, "destination": ctx.RemoteCIDRs},
+				{"from_zone": "VPN", "to_zone": "LAN", "source": ctx.RemoteCIDRs, "destination": ctx.LocalCIDRs},
 			},
 			"nat_exemption": "Exempt both directions before public SNAT; verify original sources.",
 		},
-		"backup": backup,
+		"backup": ctx.Backup,
 		"acceptance": map[string]any{
 			"status":    "SKIP",
 			"ike_child": "SKIP",
@@ -551,7 +592,11 @@ func RenderPeerMarkdown(data map[string]any) string {
 	fmt.Fprintf(&b, "| 远端 Hub 公网地址 | `%s` |\n", remote["public_endpoint"])
 	fmt.Fprintf(&b, "| 本端 IKE ID | `%s` |\n", local["ike_identity"])
 	fmt.Fprintf(&b, "| 远端 IKE ID | `%s` |\n", remote["ike_identity"])
-	fmt.Fprintf(&b, "| 版本 / 认证 | `IKEv2 / PSK` |\n")
+	ver := 2
+	if v, ok := ike["version"].(int); ok && v == 1 {
+		ver = 1
+	}
+	fmt.Fprintf(&b, "| 版本 / 认证 | `IKEv%d / PSK` |\n", ver)
 	fmt.Fprintf(&b, "| PSK | `%s` |\n", ike["psk"])
 	fmt.Fprintf(&b, "| 提议 | `%s` |\n", ike["proposal"])
 	fmt.Fprintf(&b, "| 生存期 / DPD | `%vs / %vs` |\n\n", ike["lifetime_seconds"], ike["dpd_delay_seconds"])
@@ -572,74 +617,51 @@ func RenderPeerMarkdown(data map[string]any) string {
 	return b.String()
 }
 
-func tencentEncryName(enc string) string {
-	switch enc {
-	case "aes256":
-		return "AES-CBC-256"
-	case "aes192":
-		return "AES-CBC-192"
-	case "aes128":
-		return "AES-CBC-128"
-	case "aes256gcm16":
-		return "AES-GCM-256"
-	case "aes192gcm16":
-		return "AES-GCM-192"
-	case "aes128gcm16":
-		return "AES-GCM-128"
-	default:
-		return strings.ToUpper(enc)
+var (
+	encryNameMap = map[string]string{
+		"aes256": "AES-CBC-256", "aes192": "AES-CBC-192", "aes128": "AES-CBC-128",
+		"aes256gcm16": "AES-GCM-256", "aes192gcm16": "AES-GCM-192", "aes128gcm16": "AES-GCM-128",
 	}
-}
+	hashNameMap = map[string]string{
+		"": "AEAD", "sha256": "SHA256", "prfsha256": "SHA256",
+		"sha384": "SHA384", "prfsha384": "SHA384", "sha512": "SHA512", "prfsha512": "SHA512",
+	}
+	dhGroupMap = map[string]string{
+		"modp2048": "GROUP14", "modp3072": "GROUP15", "modp4096": "GROUP16", "modp6144": "GROUP17",
+		"modp8192": "GROUP18", "ecp256": "GROUP19", "ecp384": "GROUP20", "ecp521": "GROUP21",
+	}
+	idTypeMap = map[string]string{
+		"ID_IPV4_ADDR": "ADDRESS", "ID_FQDN": "FQDN", "ID_RFC822_ADDR": "USER_FQDN",
+	}
+)
 
-func tencentHashName(h string) string {
-	switch h {
-	case "":
-		return "AEAD"
-	case "sha256", "prfsha256":
-		return "SHA256"
-	case "sha384", "prfsha384":
-		return "SHA384"
-	case "sha512", "prfsha512":
-		return "SHA512"
-	default:
-		return strings.ToUpper(h)
+func lookupCode(m map[string]string, key string) string {
+	if v, ok := m[key]; ok {
+		return v
 	}
-}
-
-func tencentDHGroup(g string) string {
-	switch g {
-	case "modp2048":
-		return "GROUP14"
-	case "modp3072":
-		return "GROUP15"
-	case "modp4096":
-		return "GROUP16"
-	case "modp6144":
-		return "GROUP17"
-	case "modp8192":
-		return "GROUP18"
-	case "ecp256":
-		return "GROUP19"
-	case "ecp384":
-		return "GROUP20"
-	case "ecp521":
-		return "GROUP21"
-	default:
-		return strings.ToUpper(g)
-	}
+	return strings.ToUpper(key)
 }
 
 func tencentIdentityType(w wireIdentity) string {
-	switch w.Type {
-	case "ID_IPV4_ADDR":
-		return "ADDRESS"
-	case "ID_FQDN":
-		return "FQDN"
-	case "ID_RFC822_ADDR":
-		return "USER_FQDN"
-	default:
-		return w.Type
+	if v, ok := idTypeMap[w.Type]; ok {
+		return v
 	}
+	return w.Type
+}
+
+func buildSPD(local, remote []string) []StandardSPDEntry {
+	spd := make([]StandardSPDEntry, 0, len(local))
+	for _, lc := range local {
+		spd = append(spd, StandardSPDEntry{LocalCidrBlock: lc, RemoteCidrBlock: slices.Clone(remote)})
+	}
+	return spd
+}
+
+func resolvedPSK(plaintext string) (string, bool) {
+	if plaintext != "" {
+		return plaintext, false
+	}
+	return PSKPlaceholder, true
 }
 
 type StandardIKESpec struct {
@@ -680,84 +702,55 @@ type StandardPeerConfig struct {
 // RenderStandardJSON generates a clean, compact 4-block standard IPsec JSON handoff
 // with deterministic field ordering (gateway perspective: LocalAddress = Hub, RemoteAddress = Peer).
 func RenderStandardJSON(p *profile.Profile, siteID string, plaintextPSK string) (*StandardPeerConfig, error) {
-	params, err := PeerParameters(p, siteID, "auto")
+	ctx, err := buildPeerContext(p, siteID, "auto")
 	if err != nil {
 		return nil, err
 	}
-	if params["status"] == "SKIP" {
+	if ctx.SkipResponse != nil {
 		return nil, &profile.ProfileError{Detail: "Handoff withheld until backup parameters are complete."}
 	}
+	l := ctx.View.Link
+	ikeAlg, espAlg := ctx.View.IKEAlg, ctx.View.ESPAlg
+	pskOut, _ := resolvedPSK(plaintextPSK)
 
-	peerSide := params["local"].(map[string]any)
-	hubSide := params["remote"].(map[string]any)
-	ike := params["ike"].(map[string]any)
-	child := params["child"].(map[string]any)
-	hubWire := hubSide["id_on_wire"].(wireIdentity)
-	peerWire := peerSide["id_on_wire"].(wireIdentity)
-
-	ikeAlg := parseProposal(ike["proposal"].(string), true)
-	espAlg := parseProposal(child["proposal"].(string), false)
-
-	hubTS := params["remote_ts"].([]string)
-	peerTS := params["local_ts"].([]string)
-	spd := make([]StandardSPDEntry, 0, len(hubTS))
-	for _, hc := range hubTS {
-		spd = append(spd, StandardSPDEntry{
-			LocalCidrBlock:  hc,
-			RemoteCidrBlock: slices.Clone(peerTS),
-		})
-	}
-
-	pskOut := PSKPlaceholder
-	if plaintextPSK != "" {
-		pskOut = plaintextPSK
-	}
-
-	ikeLife, _ := ike["lifetime_seconds"].(int)
-	childLife, _ := child["lifetime_seconds"].(int)
-	childTrafficKB, _ := child["lifetime_kb"].(int)
-
-	localIDType := tencentIdentityType(hubWire)
-	remoteIDType := tencentIdentityType(peerWire)
-	localFQDN := ""
+	localIDType := tencentIdentityType(ctx.HubWire)
+	remoteIDType := tencentIdentityType(ctx.PeerWire)
+	var localFQDN, remoteFQDN string
 	if localIDType != "ADDRESS" {
-		localFQDN = hubWire.Value
+		localFQDN = ctx.HubWire.Value
 	}
-	remoteFQDN := ""
 	if remoteIDType != "ADDRESS" {
-		remoteFQDN = peerWire.Value
+		remoteFQDN = ctx.PeerWire.Value
 	}
 
-	ikeVerStr := "IKEV2"
-	exchangeMode := ""
-	if v, ok := ike["version"].(int); ok && v == 1 {
-		ikeVerStr = "IKEV1"
-		exchangeMode = "MAIN"
+	ikeVerStr, exchangeMode := "IKEV2", ""
+	if l.EffectiveIKEVersion() == 1 {
+		ikeVerStr, exchangeMode = "IKEV1", "MAIN"
 	}
 
 	return &StandardPeerConfig{
 		IKEOptionsSpecification: StandardIKESpec{
-			PropoAuthenAlgorithm: tencentHashName(ikeAlg.Integrity),
-			PropoEncryAlgorithm:  tencentEncryName(ikeAlg.Encryption),
+			PropoAuthenAlgorithm: lookupCode(hashNameMap, ikeAlg.Integrity),
+			PropoEncryAlgorithm:  lookupCode(encryNameMap, ikeAlg.Encryption),
 			IKEVersion:           ikeVerStr,
 			ExchangeMode:         exchangeMode,
-			IKESaLifetimeSeconds: ikeLife,
-			DhGroupName:          tencentDHGroup(ikeAlg.Group),
+			IKESaLifetimeSeconds: l.IKELifetime,
+			DhGroupName:          lookupCode(dhGroupMap, ikeAlg.Group),
 			LocalIdentity:        localIDType,
 			LocalFqdnName:        localFQDN,
 			RemoteIdentity:       remoteIDType,
 			RemoteFqdnName:       remoteFQDN,
-			LocalAddress:         fmt.Sprint(hubSide["public_endpoint"]),
-			RemoteAddress:        fmt.Sprint(peerSide["public_endpoint"]),
+			LocalAddress:         p.Hub.PublicEndpoint,
+			RemoteAddress:        l.Peer,
 		},
 		IPSECOptionsSpecification: StandardIPSECSpec{
-			PfsDhGroup:             tencentDHGroup(espAlg.Group),
-			EncryptAlgorithm:       tencentEncryName(espAlg.Encryption),
-			IntegrityAlgorithm:     tencentHashName(espAlg.Integrity),
-			IPSECSaLifetimeSeconds: childLife,
-			IPSECSaLifetimeTraffic: childTrafficKB,
+			PfsDhGroup:             lookupCode(dhGroupMap, espAlg.Group),
+			EncryptAlgorithm:       lookupCode(encryNameMap, espAlg.Encryption),
+			IntegrityAlgorithm:     lookupCode(hashNameMap, espAlg.Integrity),
+			IPSECSaLifetimeSeconds: l.ChildLifetime,
+			IPSECSaLifetimeTraffic: l.ChildLifetimeKB,
 		},
-		SecurityPolicyDatabaseSet: spd,
+		SecurityPolicyDatabaseSet: buildSPD(ctx.RemoteTS, ctx.LocalTS),
 		PreShareKey:               pskOut,
 	}, nil
 }
@@ -765,42 +758,35 @@ func RenderStandardJSON(p *profile.Profile, siteID string, plaintextPSK string) 
 // RenderTencentJSON generates a concise Tencent-Cloud-VPN-Gateway-style JSON handoff
 // for external firewall engineers. Pass plaintextPSK="" for the safe redacted default.
 func RenderTencentJSON(p *profile.Profile, siteID string, plaintextPSK string) (map[string]any, error) {
-	params, err := PeerParameters(p, siteID, "auto")
+	ctx, err := buildPeerContext(p, siteID, "auto")
 	if err != nil {
 		return nil, err
 	}
-	if params["status"] == "SKIP" {
-		return params, nil
+	if ctx.SkipResponse != nil {
+		return ctx.SkipResponse, nil
 	}
+	l := ctx.View.Link
+	ikeAlg, espAlg := ctx.View.IKEAlg, ctx.View.ESPAlg
+	pskOut, pskRedacted := resolvedPSK(plaintextPSK)
 
-	local := params["local"].(map[string]any)
-	remote := params["remote"].(map[string]any)
-	ike := params["ike"].(map[string]any)
-	child := params["child"].(map[string]any)
-	delivery := params["delivery"].(map[string]any)
-	allowed := params["allowed_traffic"].(map[string]any)
-	routing := params["routing"].(map[string]any)
-	localWire := local["id_on_wire"].(wireIdentity)
-	remoteWire := remote["id_on_wire"].(wireIdentity)
-
-	ikeAlg := parseProposal(ike["proposal"].(string), true)
-	espAlg := parseProposal(child["proposal"].(string), false)
-
-	localTS := params["local_ts"].([]string)
-	remoteTS := params["remote_ts"].([]string)
-	spd := make([]map[string]any, 0, len(localTS))
-	for _, lc := range localTS {
+	spd := make([]map[string]any, 0, len(ctx.LocalTS))
+	for _, e := range buildSPD(ctx.LocalTS, ctx.RemoteTS) {
 		spd = append(spd, map[string]any{
-			"LocalCidrBlock":  lc,
-			"RemoteCidrBlock": slices.Clone(remoteTS),
+			"LocalCidrBlock":  e.LocalCidrBlock,
+			"RemoteCidrBlock": e.RemoteCidrBlock,
 		})
 	}
-
-	pskOut := PSKPlaceholder
-	pskRedacted := true
-	if plaintextPSK != "" {
-		pskOut = plaintextPSK
-		pskRedacted = false
+	ikeVerStr := "IKEV2"
+	if l.EffectiveIKEVersion() == 1 {
+		ikeVerStr = "IKEV1"
+	}
+	prfAlg := ""
+	if ikeAlg.PRF != "" {
+		prfAlg = "PRF-HMAC-" + lookupCode(hashNameMap, ikeAlg.PRF)
+	}
+	var prio any
+	if ctx.View.SiteLink.RoutePriority != nil {
+		prio = *ctx.View.SiteLink.RoutePriority
 	}
 
 	return map[string]any{
@@ -810,39 +796,39 @@ func RenderTencentJSON(p *profile.Profile, siteID string, plaintextPSK string) (
 			"EventName":      p.Event.Name,
 			"LocalSiteId":    siteID,
 			"RemoteHubId":    p.Hub.ID,
-			"SelectorMode":   params["selector_mode"],
-			"ProfileSha256":  delivery["profile_sha256"],
+			"SelectorMode":   l.SelectorMode,
+			"ProfileSha256":  ctx.ProfileSHA256,
 			"PskRedacted":    pskRedacted,
 		},
 		"IKEOptionsSpecification": map[string]any{
-			"IKEVersion":           "IKEV2",
-			"PropoEncryAlgorithm":  tencentEncryName(ikeAlg.Encryption),
-			"PropoAuthenAlgorithm": tencentHashName(ikeAlg.Integrity),
-			"PrfAlgorithm":         "PRF-HMAC-" + tencentHashName(ikeAlg.PRF),
-			"DhGroupName":          tencentDHGroup(ikeAlg.Group),
-			"IKESaLifetimeSeconds": ike["lifetime_seconds"],
-			"DpdDelaySeconds":      ike["dpd_delay_seconds"],
-			"LocalIdentityType":    tencentIdentityType(localWire),
-			"LocalIdentity":        localWire.Value,
-			"RemoteIdentityType":   tencentIdentityType(remoteWire),
-			"RemoteIdentity":       remoteWire.Value,
-			"LocalAddress":         local["public_endpoint"],
-			"RemoteAddress":        remote["public_endpoint"],
+			"IKEVersion":           ikeVerStr,
+			"PropoEncryAlgorithm":  lookupCode(encryNameMap, ikeAlg.Encryption),
+			"PropoAuthenAlgorithm": lookupCode(hashNameMap, ikeAlg.Integrity),
+			"PrfAlgorithm":         prfAlg,
+			"DhGroupName":          lookupCode(dhGroupMap, ikeAlg.Group),
+			"IKESaLifetimeSeconds": l.IKELifetime,
+			"DpdDelaySeconds":      l.DPDDelay,
+			"LocalIdentityType":    tencentIdentityType(ctx.PeerWire),
+			"LocalIdentity":        ctx.PeerWire.Value,
+			"RemoteIdentityType":   tencentIdentityType(ctx.HubWire),
+			"RemoteIdentity":       ctx.HubWire.Value,
+			"LocalAddress":         l.Peer,
+			"RemoteAddress":        p.Hub.PublicEndpoint,
 		},
 		"IPSECOptionsSpecification": map[string]any{
 			"Mode":                   "TUNNEL",
 			"Protocol":               "ESP",
-			"EncryptAlgorithm":       tencentEncryName(espAlg.Encryption),
-			"IntegrityAlgorithm":     tencentHashName(espAlg.Integrity),
-			"PfsDhGroup":             tencentDHGroup(espAlg.Group),
-			"IPSECSaLifetimeSeconds": child["lifetime_seconds"],
-			"IPSECSaLifetimeTraffic": child["lifetime_kb"],
+			"EncryptAlgorithm":       lookupCode(encryNameMap, espAlg.Encryption),
+			"IntegrityAlgorithm":     lookupCode(hashNameMap, espAlg.Integrity),
+			"PfsDhGroup":             lookupCode(dhGroupMap, espAlg.Group),
+			"IPSECSaLifetimeSeconds": l.ChildLifetime,
+			"IPSECSaLifetimeTraffic": l.ChildLifetimeKB,
 		},
 		"SecurityPolicyDatabaseSet": spd,
 		"AuthorizedTrafficAndRouting": map[string]any{
-			"LocalLanCidrs":        allowed["local_cidrs"],
-			"RemoteLanCidrs":       allowed["remote_cidrs"],
-			"RoutePriority":        routing["primary_route_priority"],
+			"LocalLanCidrs":        ctx.LocalCIDRs,
+			"RemoteLanCidrs":       ctx.RemoteCIDRs,
+			"RoutePriority":        prio,
 			"NatExemptionRequired": true,
 			"SourceNat":            false,
 		},
@@ -853,68 +839,72 @@ func RenderTencentJSON(p *profile.Profile, siteID string, plaintextPSK string) (
 // RenderVendorDraft produces an annotated NOT_APPLYABLE_CONFIG reference CLI snippet
 // for partner engineers (supported vendors: "hillstone", "strongswan").
 func RenderVendorDraft(p *profile.Profile, siteID, vendor, plaintextPSK string) (string, error) {
-	tc, err := RenderTencentJSON(p, siteID, plaintextPSK)
+	ctx, err := buildPeerContext(p, siteID, "auto")
 	if err != nil {
 		return "", err
 	}
-	if s, _ := tc["status"].(string); s == "SKIP" {
+	if ctx.SkipResponse != nil {
 		return "# NOT_APPLYABLE_CONFIG: SKIP/INCOMPLETE backup parameters\n", nil
 	}
-	meta := tc["Meta"].(map[string]any)
-	ike := tc["IKEOptionsSpecification"].(map[string]any)
-	ipsec := tc["IPSECOptionsSpecification"].(map[string]any)
-	auth := tc["AuthorizedTrafficAndRouting"].(map[string]any)
-	psk := tc["PreShareKey"].(string)
-	remoteLANs := auth["RemoteLanCidrs"].([]string)
-	localLANs := auth["LocalLanCidrs"].([]string)
+	l := ctx.View.Link
+	ver := l.EffectiveIKEVersion()
+	ikeAlg, espAlg := ctx.View.IKEAlg, ctx.View.ESPAlg
+	ikeEnc := lookupCode(encryNameMap, ikeAlg.Encryption)
+	ikeHash := lookupCode(hashNameMap, ikeAlg.Integrity)
+	ikeDH := lookupCode(dhGroupMap, ikeAlg.Group)
+	espEnc := lookupCode(encryNameMap, espAlg.Encryption)
+	espHash := lookupCode(hashNameMap, espAlg.Integrity)
+	espDH := lookupCode(dhGroupMap, espAlg.Group)
+	psk, _ := resolvedPSK(plaintextPSK)
 
 	switch strings.ToLower(vendor) {
 	case "hillstone", "stoneos":
 		var b strings.Builder
 		b.WriteString("! =====================================================================\n")
 		b.WriteString("! NOT_APPLYABLE_CONFIG — Hillstone StoneOS Reference Draft\n")
-		fmt.Fprintf(&b, "! Event: %s | Site: %s | Mode: %s\n", meta["EventId"], siteID, meta["SelectorMode"])
+		fmt.Fprintf(&b, "! Event: %s | Site: %s | Mode: %s\n", p.Event.ID, siteID, l.SelectorMode)
 		b.WriteString("! Replace <WAN_IF>, <TUNNEL_IF>, <VR>, <LAN_ZONE>, <VPN_ZONE> on site.\n")
 		b.WriteString("! =====================================================================\n\n")
 		fmt.Fprintf(&b, "isakmp proposal prop-ike-%s\n", siteID)
-		fmt.Fprintf(&b, "  encryption %s\n", strings.ToLower(strings.ReplaceAll(ike["PropoEncryAlgorithm"].(string), "AES-CBC-", "aes-")))
-		fmt.Fprintf(&b, "  hash %s\n", strings.ToLower(ike["PropoAuthenAlgorithm"].(string)))
-		fmt.Fprintf(&b, "  group %s\n", strings.TrimPrefix(strings.ToLower(ike["DhGroupName"].(string)), "group"))
-		fmt.Fprintf(&b, "  lifetime %v\nexit\n\n", ike["IKESaLifetimeSeconds"])
-		fmt.Fprintf(&b, "isakmp peer peer-%s\n", meta["RemoteHubId"])
-		b.WriteString("  version 2\n")
-		fmt.Fprintf(&b, "  interface <WAN_IF>\n  peer %s\n", ike["RemoteAddress"])
-		fmt.Fprintf(&b, "  local-id %s %s\n", strings.ToLower(ike["LocalIdentityType"].(string)), ike["LocalIdentity"])
-		fmt.Fprintf(&b, "  peer-id %s %s\n", strings.ToLower(ike["RemoteIdentityType"].(string)), ike["RemoteIdentity"])
-		fmt.Fprintf(&b, "  pre-share %s\n", psk)
-		fmt.Fprintf(&b, "  isakmp-proposal prop-ike-%s\n", siteID)
-		fmt.Fprintf(&b, "  dpd interval %v retry 3\nexit\n\n", ike["DpdDelaySeconds"])
-		fmt.Fprintf(&b, "tunnel ipsec tun-%s auto\n", meta["RemoteHubId"])
-		fmt.Fprintf(&b, "  isakmp-peer peer-%s\n", meta["RemoteHubId"])
-		fmt.Fprintf(&b, "  ipsec-proposal esp-%s-%s-pfs-%s\n",
-			strings.ToLower(ipsec["EncryptAlgorithm"].(string)),
-			strings.ToLower(ipsec["IntegrityAlgorithm"].(string)),
-			strings.ToLower(ipsec["PfsDhGroup"].(string)))
-		b.WriteString("exit\n\n")
+		fmt.Fprintf(&b, "  encryption %s\n  hash %s\n  group %s\n  lifetime %d\nexit\n\n",
+			strings.ToLower(strings.ReplaceAll(ikeEnc, "AES-CBC-", "aes-")),
+			strings.ToLower(ikeHash),
+			strings.TrimPrefix(strings.ToLower(ikeDH), "group"),
+			l.IKELifetime)
+		fmt.Fprintf(&b, "isakmp peer peer-%s\n  version %d\n  interface <WAN_IF>\n  peer %s\n", p.Hub.ID, ver, p.Hub.PublicEndpoint)
+		fmt.Fprintf(&b, "  local-id %s %s\n  peer-id %s %s\n  pre-share %s\n",
+			strings.ToLower(tencentIdentityType(ctx.PeerWire)), ctx.PeerWire.Value,
+			strings.ToLower(tencentIdentityType(ctx.HubWire)), ctx.HubWire.Value, psk)
+		fmt.Fprintf(&b, "  isakmp-proposal prop-ike-%s\n  dpd interval %d retry 3\nexit\n\n", siteID, l.DPDDelay)
+		fmt.Fprintf(&b, "tunnel ipsec tun-%s auto\n  isakmp-peer peer-%s\n  ipsec-proposal esp-%s-%s-pfs-%s\nexit\n\n",
+			p.Hub.ID, p.Hub.ID, strings.ToLower(espEnc), strings.ToLower(espHash), strings.ToLower(espDH))
 		b.WriteString("! Static routes via <TUNNEL_IF> (route-based recommended):\n")
-		for _, r := range remoteLANs {
-			fmt.Fprintf(&b, "ip route %s interface <TUNNEL_IF> distance %v\n", r, auth["RoutePriority"])
+		var prio any
+		if ctx.View.SiteLink.RoutePriority != nil {
+			prio = *ctx.View.SiteLink.RoutePriority
+		}
+		for _, r := range ctx.RemoteCIDRs {
+			fmt.Fprintf(&b, "ip route %s interface <TUNNEL_IF> distance %v\n", r, prio)
 		}
 		fmt.Fprintf(&b, "\n! Ensure NO-NAT & bidirectional security policy for LAN [%s] <-> Remote [%s]\n",
-			strings.Join(localLANs, ", "), strings.Join(remoteLANs, ", "))
+			strings.Join(ctx.LocalCIDRs, ", "), strings.Join(ctx.RemoteCIDRs, ", "))
 		return b.String(), nil
 
 	case "strongswan", "swanctl":
 		var b strings.Builder
 		b.WriteString("# NOT_APPLYABLE_CONFIG — strongSwan swanctl.conf Reference Draft\n")
-		fmt.Fprintf(&b, "connections {\n  to-%s {\n    version = 2\n", meta["RemoteHubId"])
-		fmt.Fprintf(&b, "    local_addrs = %s\n    remote_addrs = %s\n", ike["LocalAddress"], ike["RemoteAddress"])
-		fmt.Fprintf(&b, "    dpd_delay = %vs\n    rekey_time = %vs\n    encap = yes\n", ike["DpdDelaySeconds"], ike["IKESaLifetimeSeconds"])
-		fmt.Fprintf(&b, "    local { auth = psk; id = %s }\n    remote { auth = psk; id = %s }\n", ike["LocalIdentity"], ike["RemoteIdentity"])
-		fmt.Fprintf(&b, "    children {\n      net {\n        local_ts = %s\n        remote_ts = %s\n        life_time = %vs\n        start_action = start\n      }\n    }\n  }\n}\n",
-			strings.Join(localLANs, ", "), strings.Join(remoteLANs, ", "), ipsec["IPSECSaLifetimeSeconds"])
+		fmt.Fprintf(&b, "connections {\n  to-%s {\n    version = %d\n    local_addrs = %s\n    remote_addrs = %s\n    dpd_delay = %ds\n",
+			p.Hub.ID, ver, l.Peer, p.Hub.PublicEndpoint, l.DPDDelay)
+		if ver == 1 {
+			fmt.Fprintf(&b, "    aggressive = no\n    reauth_time = %ds\n    encap = no\n", l.IKELifetime)
+		} else {
+			fmt.Fprintf(&b, "    rekey_time = %ds\n    encap = yes\n", l.IKELifetime)
+		}
+		fmt.Fprintf(&b, "    local { auth = psk; id = %s }\n    remote { auth = psk; id = %s }\n", ctx.PeerWire.Value, ctx.HubWire.Value)
+		fmt.Fprintf(&b, "    children {\n      net {\n        local_ts = %s\n        remote_ts = %s\n        life_time = %ds\n        start_action = start\n      }\n    }\n  }\n}\n",
+			strings.Join(ctx.LocalCIDRs, ", "), strings.Join(ctx.RemoteCIDRs, ", "), l.ChildLifetime)
 		fmt.Fprintf(&b, "secrets {\n  ike-hub {\n    id-1 = %s\n    id-2 = %s\n    secret = %q\n  }\n}\n",
-			ike["LocalIdentity"], ike["RemoteIdentity"], psk)
+			ctx.PeerWire.Value, ctx.HubWire.Value, psk)
 		return b.String(), nil
 
 	default:

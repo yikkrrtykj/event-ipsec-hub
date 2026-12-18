@@ -32,7 +32,6 @@ import (
 type Config struct {
 	SocketPath       string
 	SocketGID        int
-	DBPath           string
 	AlertChannelFile string
 	Interval         time.Duration
 	RetentionDays    int
@@ -47,6 +46,7 @@ type Daemon struct {
 	store         *storage.Store
 	host          host.Runner
 	alertEng      *alert.Engine
+	collectMu     sync.Mutex
 	mu            sync.Mutex
 	prevXFRM      map[string]uint64
 	prevNFTDrops  uint64
@@ -97,14 +97,16 @@ func (d *Daemon) reloadAlertSender() {
 	d.alertEng.SetSender(alert.NewFeishuSender(cfg, nil))
 }
 
+func (d *Daemon) lookupSite(connName string) string {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.connToSite[connName]
+}
+
 // OnVICIEvent persists a real-time strongSwan VICI lifecycle event and tracks recent rekeys.
 func (d *Daemon) OnVICIEvent(ev storage.TimelineEvent) {
 	if ev.SiteID == "" && ev.LinkID != "" {
-		d.mu.Lock()
-		if s, ok := d.connToSite[ev.LinkID]; ok {
-			ev.SiteID = s
-		}
-		d.mu.Unlock()
+		ev.SiteID = d.lookupSite(ev.LinkID)
 	}
 	if ev.Category == "IKE_REKEY" || ev.Category == "CHILD_REKEY" {
 		if ev.SiteID != "" {
@@ -140,15 +142,23 @@ func (d *Daemon) ensureVICIWatcher(ctx context.Context, pid int, m *manifest.Dep
 	d.watcherCancel = cancel
 	d.mu.Unlock()
 
-	go func(targetPID int, snapMap map[string]string) {
-		_ = telemetry.WatchVICIEvents(watchCtx, targetPID, snapMap, d.OnVICIEvent)
+	go func(targetPID int) {
+		_ = telemetry.WatchVICIEvents(watchCtx, targetPID, d.lookupSite, d.OnVICIEvent)
 		d.mu.Lock()
 		if d.watcherPID == targetPID {
 			d.watcherPID = 0
 			d.watcherCancel = nil
 		}
 		d.mu.Unlock()
-	}(pid, mapping)
+	}(pid)
+}
+
+func decodeRPC[T any](raw json.RawMessage, errMsg string) (T, error) {
+	var p T
+	if err := json.Unmarshal(raw, &p); err != nil {
+		return p, secureio.Stop(errMsg)
+	}
+	return p, nil
 }
 
 // HandleRPC dispatches strictly typed privileged requests from the non-root Web process.
@@ -157,16 +167,10 @@ func (d *Daemon) HandleRPC(ctx context.Context, method string, raw json.RawMessa
 	case rpc.MethodPing:
 		return map[string]any{"status": "PASS", "role": "hub-agent", "time_utc": time.Now().UTC().Format(time.RFC3339)}, nil
 
-	case rpc.MethodCheckHost:
-		return diagnostics.CheckHost(), nil
-
-	case rpc.MethodStatus:
-		return diagnostics.StatusReport(d.host), nil
-
 	case rpc.MethodApplyProfile:
-		var p rpc.ApplyParams
-		if err := json.Unmarshal(raw, &p); err != nil {
-			return nil, secureio.Stop("Invalid apply RPC parameters.")
+		p, err := decodeRPC[rpc.ApplyParams](raw, "Invalid apply RPC parameters.")
+		if err != nil {
+			return nil, err
 		}
 		parsed, err := profile.ParseProfile([]byte(p.YAMLContent))
 		if err != nil {
@@ -181,10 +185,10 @@ func (d *Daemon) HandleRPC(ctx context.Context, method string, raw json.RawMessa
 				return nil, err
 			}
 		} else {
-			if err := secureio.AtomicWrite(cfgPath+".dryrun.yaml", []byte(p.YAMLContent), 0o600); err != nil {
+			cfgPath += ".dryrun.yaml"
+			if err := secureio.AtomicWrite(cfgPath, []byte(p.YAMLContent), 0o600); err != nil {
 				return nil, err
 			}
-			cfgPath = cfgPath + ".dryrun.yaml"
 			defer func() { _ = secureio.RemoveFile(cfgPath) }()
 		}
 		res, err := transaction.NewDeployment(d.host).Dispatch(transaction.DispatchOptions{
@@ -210,22 +214,10 @@ func (d *Daemon) HandleRPC(ctx context.Context, method string, raw json.RawMessa
 		}
 		return res, err
 
-	case rpc.MethodRollback:
-		var p rpc.RollbackParams
-		if err := json.Unmarshal(raw, &p); err != nil {
-			return nil, secureio.Stop("Invalid rollback RPC parameters.")
-		}
-		return transaction.NewDeployment(d.host).Dispatch(transaction.DispatchOptions{
-			Action:      "rollback",
-			Confirmed:   p.Confirmed,
-			BackupID:    p.BackupID,
-			Maintenance: p.Maintenance,
-		})
-
 	case rpc.MethodReconnect:
-		var p rpc.ReconnectParams
-		if err := json.Unmarshal(raw, &p); err != nil {
-			return nil, secureio.Stop("Invalid reconnect RPC parameters.")
+		p, err := decodeRPC[rpc.ReconnectParams](raw, "Invalid reconnect RPC parameters.")
+		if err != nil {
+			return nil, err
 		}
 		return transaction.NewDeployment(d.host).Dispatch(transaction.DispatchOptions{
 			Action:    "reconnect",
@@ -234,9 +226,9 @@ func (d *Daemon) HandleRPC(ctx context.Context, method string, raw json.RawMessa
 		})
 
 	case rpc.MethodRekey:
-		var p rpc.RekeyParams
-		if err := json.Unmarshal(raw, &p); err != nil {
-			return nil, secureio.Stop("Invalid rekey RPC parameters.")
+		p, err := decodeRPC[rpc.RekeyParams](raw, "Invalid rekey RPC parameters.")
+		if err != nil {
+			return nil, err
 		}
 		return transaction.NewDeployment(d.host).Dispatch(transaction.DispatchOptions{
 			Action:    "rekey",
@@ -246,23 +238,23 @@ func (d *Daemon) HandleRPC(ctx context.Context, method string, raw json.RawMessa
 		})
 
 	case rpc.MethodTunnelDiagnostics:
-		var p rpc.TunnelDiagnosticsParams
-		if err := json.Unmarshal(raw, &p); err != nil {
-			return nil, secureio.Stop("Invalid tunnel diagnostics RPC parameters.")
+		p, err := decodeRPC[rpc.TunnelDiagnosticsParams](raw, "Invalid tunnel diagnostics RPC parameters.")
+		if err != nil {
+			return nil, err
 		}
 		return d.tunnelDiagnostics(ctx, strings.TrimSpace(p.Site)), nil
 
 	case rpc.MethodProbePing:
-		var p rpc.ProbePingParams
-		if err := json.Unmarshal(raw, &p); err != nil {
-			return nil, secureio.Stop("Invalid ping probe RPC parameters.")
+		p, err := decodeRPC[rpc.ProbePingParams](raw, "Invalid ping probe RPC parameters.")
+		if err != nil {
+			return nil, err
 		}
 		return d.probePing(ctx, p)
 
 	case rpc.MethodWriteSecret:
-		var p rpc.WriteSecretParams
-		if err := json.Unmarshal(raw, &p); err != nil {
-			return nil, secureio.Stop("Invalid secret write parameters.")
+		p, err := decodeRPC[rpc.WriteSecretParams](raw, "Invalid secret write parameters.")
+		if err != nil {
+			return nil, err
 		}
 		path, err := secureio.ValidateSecretRef(p.SecretRef)
 		if err != nil {
@@ -285,9 +277,9 @@ func (d *Daemon) HandleRPC(ctx context.Context, method string, raw json.RawMessa
 		return map[string]any{"status": "PASS", "ref": p.SecretRef, "sha256": sha}, nil
 
 	case rpc.MethodReadSecretAudit:
-		var p rpc.ReadSecretAuditParams
-		if err := json.Unmarshal(raw, &p); err != nil {
-			return nil, secureio.Stop("Invalid audited secret read parameters.")
+		p, err := decodeRPC[rpc.ReadSecretAuditParams](raw, "Invalid audited secret read parameters.")
+		if err != nil {
+			return nil, err
 		}
 		path, err := secureio.ValidateSecretRef(p.SecretRef)
 		if err != nil {
@@ -311,9 +303,9 @@ func (d *Daemon) HandleRPC(ctx context.Context, method string, raw json.RawMessa
 		return map[string]any{"psk": string(key)}, nil
 
 	case rpc.MethodFailoverGate:
-		var p rpc.FailoverGateParams
-		if err := json.Unmarshal(raw, &p); err != nil {
-			return nil, secureio.Stop("Invalid failover gate parameters.")
+		p, err := decodeRPC[rpc.FailoverGateParams](raw, "Invalid failover gate parameters.")
+		if err != nil {
+			return nil, err
 		}
 		res, err := transaction.ApplyHubXFRMGate(p.Locked, d.host)
 		if err == nil && d.store != nil {
@@ -333,9 +325,9 @@ func (d *Daemon) HandleRPC(ctx context.Context, method string, raw json.RawMessa
 		return res, err
 
 	case rpc.MethodSaveAlertChannel:
-		var p rpc.SaveAlertChannelParams
-		if err := json.Unmarshal(raw, &p); err != nil {
-			return nil, secureio.Stop("Invalid alert channel parameters.")
+		p, err := decodeRPC[rpc.SaveAlertChannelParams](raw, "Invalid alert channel parameters.")
+		if err != nil {
+			return nil, err
 		}
 		existing, _, _ := alert.LoadFeishuChannel(d.cfg.AlertChannelFile)
 		cfg := alert.FeishuChannelConfig{
@@ -362,9 +354,9 @@ func (d *Daemon) HandleRPC(ctx context.Context, method string, raw json.RawMessa
 		}, nil
 
 	case rpc.MethodTestAlertChannel:
-		var p rpc.TestAlertChannelParams
-		if err := json.Unmarshal(raw, &p); err != nil {
-			return nil, secureio.Stop("Invalid alert test parameters.")
+		p, err := decodeRPC[rpc.TestAlertChannelParams](raw, "Invalid alert test parameters.")
+		if err != nil {
+			return nil, err
 		}
 		targetURL := p.WebhookURL
 		secret := p.Secret
@@ -388,9 +380,9 @@ func (d *Daemon) HandleRPC(ctx context.Context, method string, raw json.RawMessa
 		return map[string]any{"status": "PASS", "masked_url": alert.MaskFeishuURL(targetURL)}, nil
 
 	case rpc.MethodNotifyFailover:
-		var p rpc.NotifyFailoverParams
-		if err := json.Unmarshal(raw, &p); err != nil {
-			return nil, secureio.Stop("Invalid failover notification parameters.")
+		p, err := decodeRPC[rpc.NotifyFailoverParams](raw, "Invalid failover notification parameters.")
+		if err != nil {
+			return nil, err
 		}
 		sev := strings.TrimSpace(p.Severity)
 		if sev == "" {
@@ -433,13 +425,6 @@ func (d *Daemon) HandleRPC(ctx context.Context, method string, raw json.RawMessa
 			return nil, deliverErr
 		}
 		return map[string]any{"status": "PASS", "delivered": true}, nil
-
-	case rpc.MethodSyncAllowlist:
-		var p rpc.SyncAllowlistParams
-		if err := json.Unmarshal(raw, &p); err != nil {
-			return nil, secureio.Stop("Invalid allowlist parameters.")
-		}
-		return map[string]any{"status": "PASS", "port": p.Port, "cidrs": p.CIDRs}, nil
 
 	default:
 		return nil, secureio.Stop("Unsupported RPC method: " + method)
@@ -538,14 +523,16 @@ func extractPrimaryProbes(active *live.ActiveRecord) map[string]activeProbeSpec 
 
 // CollectOnce performs one 4-layer synchronized telemetry collection cycle and persists results.
 func (d *Daemon) CollectOnce(ctx context.Context) error {
-	if d.store == nil {
+	if d.store == nil || !d.collectMu.TryLock() {
 		return nil
 	}
+	defer d.collectMu.Unlock()
+
 	inst, err := transaction.InstalledRecord()
 	if err != nil {
 		return nil // Not installed yet; skip quietly.
 	}
-	active, m, liveSnap, pid, err := diagnostics.InspectOwned(d.host, inst, false)
+	active, m, liveSnap, pid, err := diagnostics.InspectOwned(d.host, inst)
 	if err != nil || m == nil || active == nil {
 		return err
 	}
@@ -574,12 +561,36 @@ func (d *Daemon) CollectOnce(ctx context.Context) error {
 
 	innerProbes := extractPrimaryProbes(active)
 	rules, _ := d.store.ListAlertRules()
-	recentEvents, _ := d.store.QueryTimelineEvents("", nowMs-60_000, nowMs+1000, 100)
+	recentEvents, _ := d.store.QueryRecentTimelineEvents("", nowMs-60_000, nowMs+1000, 100)
+	hubID := extractHubID(active)
 
-	for _, l := range m.Links {
+	outers := make([]telemetry.OuterProbeResult, len(m.Links))
+	inners := make([]telemetry.InnerProbeResult, len(m.Links))
+	var wg sync.WaitGroup
+	for i, l := range m.Links {
+		inners[i] = telemetry.InnerProbeResult{State: telemetry.StateUnknown}
+		wg.Add(1)
+		go func(idx int, link manifest.Link) {
+			defer wg.Done()
+			var innerWG sync.WaitGroup
+			if ps, ok := innerProbes[link.SiteID]; ok {
+				innerWG.Add(1)
+				go func() {
+					defer innerWG.Done()
+					inners[idx] = telemetry.ProbeInner(ctx, ps.Protocol, ps.Target, ps.Port, link.TunnelLocalIP(), "")
+				}()
+			}
+			outers[idx] = telemetry.ProbeOuter(ctx, link.Peer, link.Source, 2, false)
+			innerWG.Wait()
+		}(i, l)
+	}
+	wg.Wait()
+
+	samples := make([]storage.MetricSample, len(m.Links))
+	diags := make([]telemetry.DiagnosisResult, len(m.Links))
+	for i, l := range m.Links {
 		ike := liveSnap.Get(l.Name())
-		l2IKE := telemetry.StateDown
-		l2Child := telemetry.StateDown
+		l2IKE, l2Child := telemetry.StateDown, telemetry.StateDown
 		var rxBytes, txBytes uint64
 		if ike != nil {
 			l2IKE = telemetry.StateUp
@@ -590,10 +601,6 @@ func (d *Daemon) CollectOnce(ctx context.Context) error {
 			}
 		}
 
-		// Layer 1 outer WAN ICMP probe
-		outer := telemetry.ProbeOuter(ctx, l.Peer, l.Source, 2, false)
-
-		// Compute bps from previous sample
 		var rxBps, txBps float64
 		d.mu.Lock()
 		if prev, ok := d.prevRxTx[l.Name()]; ok && nowMs > int64(prev[0]) {
@@ -609,23 +616,17 @@ func (d *Daemon) CollectOnce(ctx context.Context) error {
 		rekeys := d.countRecentRekeys(l.SiteID, nowMs)
 		d.mu.Unlock()
 
-		// Layer 4 end-to-end inner probe (if configured for this site in active profile)
-		l4Res := telemetry.InnerProbeResult{State: telemetry.StateUnknown}
-		if ps, ok := innerProbes[l.SiteID]; ok {
-			l4Res = telemetry.ProbeInner(ctx, ps.Protocol, ps.Target, ps.Port, l.TunnelLocalIP(), "")
-		}
-
 		sample := storage.MetricSample{
 			TsMs:           nowMs,
 			EventID:        m.EventID,
-			HubID:          extractHubID(active),
+			HubID:          hubID,
 			SiteID:         l.SiteID,
 			LinkID:         l.KeyID(),
 			ISPLabel:       l.ISPLabel,
-			L1OuterState:   outer.State,
-			L1OuterRTTMs:   outer.RTTMs,
-			L1OuterLoss:    outer.Loss,
-			L1Mode:         outer.Mode,
+			L1OuterState:   outers[i].State,
+			L1OuterRTTMs:   outers[i].RTTMs,
+			L1OuterLoss:    outers[i].Loss,
+			L1Mode:         outers[i].Mode,
 			L2IKEState:     l2IKE,
 			L2ChildState:   l2Child,
 			L2Rekeys10m:    rekeys,
@@ -635,16 +636,20 @@ func (d *Daemon) CollectOnce(ctx context.Context) error {
 			L3TxBytes:      txBytes,
 			L3XFRMErrDelta: xfrmDelta,
 			L3NFTDropDelta: nftDelta,
-			L4UDPState:     l4Res.State,
-			L4UDPRTTMs:     l4Res.RTTMs,
-			L4UDPP95Ms:     l4Res.P95Ms,
-			L4UDPLoss:      l4Res.Loss,
+			L4UDPState:     inners[i].State,
+			L4UDPRTTMs:     inners[i].RTTMs,
+			L4UDPP95Ms:     inners[i].P95Ms,
+			L4UDPLoss:      inners[i].Loss,
 		}
 		diag := telemetry.Diagnose(sample, recentEvents)
 		sample.RootCause = diag.Code
 		sample.RootDetail = diag.SummaryZH
-		_ = d.store.InsertMetricSample(sample)
-		d.alertEng.Evaluate(ctx, rules, sample, diag, now)
+		samples[i] = sample
+		diags[i] = diag
+	}
+	_ = d.store.InsertMetricSamplesBatch(samples)
+	for i := range samples {
+		d.alertEng.Evaluate(ctx, rules, samples[i], diags[i], now)
 	}
 	return nil
 }
@@ -692,7 +697,7 @@ func (d *Daemon) tunnelDiagnostics(ctx context.Context, siteID string) map[strin
 
 	linkName := ""
 	if inst, err := transaction.InstalledRecord(); err == nil {
-		if active, m, liveSnap, _, err := diagnostics.InspectOwned(d.host, inst, false); err == nil && m != nil && active != nil {
+		if active, m, liveSnap, _, err := diagnostics.InspectOwned(d.host, inst); err == nil && m != nil && active != nil {
 			for _, l := range m.Links {
 				if l.SiteID == siteID {
 					linkName = l.Name()
@@ -727,35 +732,44 @@ func (d *Daemon) tunnelDiagnostics(ctx context.Context, siteID string) map[strin
 	}
 
 	if runtime.GOOS == "linux" {
-		sasArgs := []string{"--list-sas", "--uri", host.SocketURI}
-		if linkName != "" {
-			sasArgs = append(sasArgs, "--ike", linkName)
-		}
-		cctx, cancel := context.WithTimeout(ctx, 4*time.Second)
-		out, err := exec.CommandContext(cctx, "swanctl", sasArgs...).CombinedOutput()
-		cancel()
-		sasText := sanitizeDiagOutput(string(out))
-		if sasText == "" && linkName != "" {
-			cctx2, cancel2 := context.WithTimeout(ctx, 4*time.Second)
-			out2, _ := exec.CommandContext(cctx2, "swanctl", "--list-sas", "--uri", host.SocketURI).CombinedOutput()
-			cancel2()
-			sasText = sanitizeDiagOutput(string(out2))
-		}
-		if err != nil && sasText == "" {
-			sasText = fmt.Sprintf("swanctl unavailable: %v", err)
-		}
-		if sasText == "" {
-			sasText = "(当前暂无活动 SA；如果刚下发配置，请确认对端已配置并等待数秒，或查看下方 strongSwan 协商日志)"
-		}
+		var sasText, logText string
+		var diagWG sync.WaitGroup
+		diagWG.Add(2)
+		go func() {
+			defer diagWG.Done()
+			sasArgs := []string{"--list-sas", "--uri", host.SocketURI}
+			if linkName != "" {
+				sasArgs = append(sasArgs, "--ike", linkName)
+			}
+			cctx, cancel := context.WithTimeout(ctx, 4*time.Second)
+			out, err := exec.CommandContext(cctx, "swanctl", sasArgs...).CombinedOutput()
+			cancel()
+			sasText = sanitizeDiagOutput(string(out))
+			if sasText == "" && linkName != "" {
+				cctx2, cancel2 := context.WithTimeout(ctx, 4*time.Second)
+				out2, _ := exec.CommandContext(cctx2, "swanctl", "--list-sas", "--uri", host.SocketURI).CombinedOutput()
+				cancel2()
+				sasText = sanitizeDiagOutput(string(out2))
+			}
+			if err != nil && sasText == "" {
+				sasText = fmt.Sprintf("swanctl unavailable: %v", err)
+			}
+			if sasText == "" {
+				sasText = "(当前暂无活动 SA；如果刚下发配置，请确认对端已配置并等待数秒，或查看下方 strongSwan 协商日志)"
+			}
+		}()
+		go func() {
+			defer diagWG.Done()
+			jctx, jcancel := context.WithTimeout(ctx, 4*time.Second)
+			jout, jerr := exec.CommandContext(jctx, "journalctl", "-u", "strongswan", "-u", "strongswan-starter", "--no-pager", "-n", "45", "--output=short-iso").CombinedOutput()
+			jcancel()
+			logText = sanitizeDiagOutput(string(jout))
+			if jerr != nil && logText == "" {
+				logText = fmt.Sprintf("journalctl unavailable: %v", jerr)
+			}
+		}()
+		diagWG.Wait()
 		res["swanctl_sas"] = sasText
-
-		jctx, jcancel := context.WithTimeout(ctx, 4*time.Second)
-		jout, jerr := exec.CommandContext(jctx, "journalctl", "-u", "strongswan", "-u", "strongswan-starter", "--no-pager", "-n", "45", "--output=short-iso").CombinedOutput()
-		jcancel()
-		logText := sanitizeDiagOutput(string(jout))
-		if jerr != nil && logText == "" {
-			logText = fmt.Sprintf("journalctl unavailable: %v", jerr)
-		}
 		res["strongswan_logs"] = logText
 	} else {
 		res["swanctl_sas"] = "(非 Linux 运行环境，未连接 strongSwan VICI)"
@@ -764,7 +778,7 @@ func (d *Daemon) tunnelDiagnostics(ctx context.Context, siteID string) map[strin
 
 	if d.store != nil {
 		nowMs := time.Now().UnixMilli()
-		if evs, err := d.store.QueryTimelineEvents(siteID, nowMs-24*60*60_000, nowMs+1000, 15); err == nil {
+		if evs, err := d.store.QueryRecentTimelineEvents(siteID, nowMs-24*60*60_000, nowMs+1000, 15); err == nil {
 			res["recent_events"] = evs
 		}
 	}
@@ -794,45 +808,25 @@ func (d *Daemon) probePing(ctx context.Context, p rpc.ProbePingParams) (map[stri
 		}
 	}
 	nowMs := time.Now().UnixMilli()
-	if runtime.GOOS != "linux" {
+	st, rawOut, targetStr, mode := telemetry.RunPing(ctx, addr.String(), sourceIP, count, false)
+	if mode == "disabled" {
 		return map[string]any{
-			"status":         "SKIP",
-			"site_id":        site,
-			"target":         addr.String(),
-			"source_ip":      sourceIP,
-			"xfrm_interface": xfrmIface,
-			"count":          count,
-			"loss_pct":       100.0,
-			"avg_rtt_ms":     0.0,
-			"raw_output":     "ICMP ping requires Linux host.",
-			"captured_at_ms": nowMs,
+			"status": "SKIP", "site_id": site, "target": addr.String(),
+			"source_ip": sourceIP, "xfrm_interface": xfrmIface, "count": count,
+			"loss_pct": 100.0, "avg_rtt_ms": 0.0,
+			"raw_output": "ICMP ping requires Linux host.", "captured_at_ms": nowMs,
 		}, nil
 	}
-
-	args := []string{"-n", "-c", strconv.Itoa(count), "-W", "1", "-i", "0.2"}
-	if sourceIP != "" {
-		args = append(args, "-I", sourceIP)
-	}
-	args = append(args, addr.String())
-
-	cctx, cancel := context.WithTimeout(ctx, time.Duration(count+3)*time.Second)
-	defer cancel()
-	out, _ := exec.CommandContext(cctx, "ping", args...).CombinedOutput()
-	rttMs, loss, ok := telemetry.ParsePingOutput(string(out))
 	status := "FAIL"
-	if ok && loss < 1.0 {
+	if st.OK && st.Loss < 1.0 {
 		status = "PASS"
 	}
 	return map[string]any{
-		"status":         status,
-		"site_id":        site,
-		"target":         addr.String(),
-		"source_ip":      sourceIP,
-		"xfrm_interface": xfrmIface,
-		"count":          count,
-		"loss_pct":       math.Round(loss*1000) / 10,
-		"avg_rtt_ms":     math.Round(rttMs*100) / 100,
-		"raw_output":     sanitizeDiagOutput(string(out)),
+		"status": status, "site_id": site, "target": targetStr,
+		"source_ip": sourceIP, "xfrm_interface": xfrmIface, "count": count,
+		"loss_pct":       math.Round(st.Loss*1000) / 10,
+		"avg_rtt_ms":     math.Round(st.AvgMs*100) / 100,
+		"raw_output":     sanitizeDiagOutput(rawOut),
 		"captured_at_ms": nowMs,
 	}, nil
 }
@@ -874,7 +868,9 @@ func (d *Daemon) Serve(ctx context.Context) error {
 			case <-ctx.Done():
 				return
 			case <-ticker.C:
-				d.recordCollectResult(d.CollectOnce(ctx))
+				tickCtx, cancel := context.WithTimeout(ctx, max(d.cfg.Interval-time.Second, 10*time.Second))
+				d.recordCollectResult(d.CollectOnce(tickCtx))
+				cancel()
 			case <-pruneTicker.C:
 				if d.store != nil {
 					days := d.cfg.RetentionDays

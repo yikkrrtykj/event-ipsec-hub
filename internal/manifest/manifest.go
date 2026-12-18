@@ -2,13 +2,14 @@ package manifest
 
 import (
 	"bytes"
+	"cmp"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"net/netip"
 	"slices"
-	"sort"
 	"strings"
 
 	"github.com/yikkrrtykj/event-ipsec-hub/internal/profile"
@@ -113,21 +114,23 @@ func (l Link) SwanctlIKEProposal() string {
 	return strings.Join(out, "-")
 }
 
-func (l Link) TunnelLocalIP() string {
+func (l Link) tunnelPrefix() (netip.Prefix, bool) {
 	if l.TunnelLocalCIDR == "" {
-		return ""
+		return netip.Prefix{}, false
 	}
-	if p, err := netip.ParsePrefix(l.TunnelLocalCIDR); err == nil && p.Addr().Is4() {
+	p, err := netip.ParsePrefix(l.TunnelLocalCIDR)
+	return p, err == nil && p.Addr().Is4()
+}
+
+func (l Link) TunnelLocalIP() string {
+	if p, ok := l.tunnelPrefix(); ok {
 		return p.Addr().String()
 	}
 	return ""
 }
 
 func (l Link) TunnelSubnet() string {
-	if l.TunnelLocalCIDR == "" {
-		return ""
-	}
-	if p, err := netip.ParsePrefix(l.TunnelLocalCIDR); err == nil && p.Addr().Is4() {
+	if p, ok := l.tunnelPrefix(); ok {
 		return p.Masked().String()
 	}
 	return ""
@@ -179,10 +182,23 @@ func (l Link) ChildSpecs() []ChildSpec {
 	}
 }
 
+func ptrEqual[T comparable](a, b *T) bool {
+	return a == b || (a != nil && b != nil && *a == *b)
+}
+
 func (l Link) Equal(other Link) bool {
-	a, _ := CanonicalJSON(l)
-	b, _ := CanonicalJSON(other)
-	return string(a) == string(b)
+	return l.SiteID == other.SiteID && l.IfID == other.IfID && l.WAN == other.WAN &&
+		l.Source == other.Source && l.Peer == other.Peer &&
+		l.LocalID == other.LocalID && l.RemoteID == other.RemoteID &&
+		l.IKEVersion == other.IKEVersion && l.IKEProposal == other.IKEProposal && l.ESPProposal == other.ESPProposal &&
+		l.IKELifetime == other.IKELifetime && l.ChildLifetime == other.ChildLifetime &&
+		l.ChildLifetimeKB == other.ChildLifetimeKB && l.DPDDelay == other.DPDDelay &&
+		l.RoutePriority == other.RoutePriority && l.SelectorMode == other.SelectorMode &&
+		l.StartAction == other.StartAction && l.DPDAction == other.DPDAction && l.CloseAction == other.CloseAction &&
+		l.PolicyPriority == other.PolicyPriority && l.LinkID == other.LinkID &&
+		l.ISPLabel == other.ISPLabel && l.TunnelLocalCIDR == other.TunnelLocalCIDR &&
+		ptrEqual(l.Gateway, other.Gateway) && ptrEqual(l.RouteTable, other.RouteTable) &&
+		slices.Equal(l.LocalTS, other.LocalTS) && slices.Equal(l.RemoteTS, other.RemoteTS)
 }
 
 type ForwardRule struct {
@@ -206,55 +222,46 @@ type DeploymentManifest struct {
 }
 
 func (m *DeploymentManifest) ResolvedForwardRules() []ResolvedForwardRule {
-	if m == nil {
+	if m == nil || len(m.ForwardRules) == 0 {
 		return nil
 	}
 	bySite := make(map[string][]Link)
 	for _, l := range m.Links {
 		bySite[l.SiteID] = append(bySite[l.SiteID], l)
 	}
-	if len(m.ForwardRules) > 0 {
-		seen := make(map[string]struct{})
-		var resolved []ResolvedForwardRule
-		for _, r := range m.ForwardRules {
-			key := r.SourceSiteID + "|" + r.TargetSiteID + "|" + strings.Join(r.SourceCIDRs, ",") + "|" + strings.Join(r.DestinationCIDRs, ",")
-			if _, ok := seen[key]; ok {
-				continue
-			}
-			seen[key] = struct{}{}
-			for _, sLink := range bySite[r.SourceSiteID] {
-				for _, dLink := range bySite[r.TargetSiteID] {
-					resolved = append(resolved, ResolvedForwardRule{
-						Source:           sLink,
-						Target:           dLink,
-						SourceCIDRs:      slices.Clone(r.SourceCIDRs),
-						DestinationCIDRs: slices.Clone(r.DestinationCIDRs),
-					})
-				}
+	seen := make(map[string]struct{}, len(m.ForwardRules))
+	var resolved []ResolvedForwardRule
+	for _, r := range m.ForwardRules {
+		key := r.SourceSiteID + "|" + r.TargetSiteID + "|" + strings.Join(r.SourceCIDRs, ",") + "|" + strings.Join(r.DestinationCIDRs, ",")
+		if _, ok := seen[key]; ok {
+			continue
+		}
+		seen[key] = struct{}{}
+		for _, sLink := range bySite[r.SourceSiteID] {
+			for _, dLink := range bySite[r.TargetSiteID] {
+				resolved = append(resolved, ResolvedForwardRule{
+					Source:           sLink,
+					Target:           dLink,
+					SourceCIDRs:      slices.Clone(r.SourceCIDRs),
+					DestinationCIDRs: slices.Clone(r.DestinationCIDRs),
+				})
 			}
 		}
-		return resolved
 	}
-	if len(m.Links) == 2 {
-		a, b := m.Links[0], m.Links[1]
-		return []ResolvedForwardRule{
-			{Source: a, Target: b, SourceCIDRs: slices.Clone(a.RemoteTS), DestinationCIDRs: slices.Clone(b.RemoteTS)},
-			{Source: b, Target: a, SourceCIDRs: slices.Clone(b.RemoteTS), DestinationCIDRs: slices.Clone(a.RemoteTS)},
-		}
-	}
-	return nil
+	return resolved
 }
 
 func (m *DeploymentManifest) Networks() []string {
 	if m == nil {
 		return nil
 	}
-	var nets []string
+	set := make(map[string]struct{})
 	for _, l := range m.Links {
-		nets = append(nets, l.RemoteTS...)
+		for _, cidr := range l.RemoteTS {
+			set[cidr] = struct{}{}
+		}
 	}
-	sort.Strings(nets)
-	return nets
+	return slices.Sorted(maps.Keys(set))
 }
 
 func (m *DeploymentManifest) Resources() map[string]any {
@@ -302,6 +309,9 @@ func (m *DeploymentManifest) Resources() map[string]any {
 			"xfrm_interface":  l.Name(),
 			"child":           l.Child(),
 		}
+		if l.TunnelLocalCIDR != "" {
+			row["tunnel_local_cidr"] = l.TunnelLocalCIDR
+		}
 		links = append(links, row)
 		for _, cidr := range l.RemoteTS {
 			routes = append(routes, map[string]any{
@@ -333,13 +343,8 @@ func (m *DeploymentManifest) Resources() map[string]any {
 		}
 	}
 
-	tables := make([]int, 0, len(symByTable))
-	for t := range symByTable {
-		tables = append(tables, t)
-	}
-	sort.Ints(tables)
-	symRules := make([]map[string]any, 0, len(tables))
-	for _, t := range tables {
+	symRules := make([]map[string]any, 0, len(symByTable))
+	for _, t := range slices.Sorted(maps.Keys(symByTable)) {
 		s := symByTable[t]
 		symRules = append(symRules, map[string]any{
 			"from_source": s.source + "/32",
@@ -372,16 +377,31 @@ func (m *DeploymentManifest) Resources() map[string]any {
 	}
 }
 
+func derefOr[T any](p *T, def T) T {
+	if p != nil {
+		return *p
+	}
+	return def
+}
+
+func strOr(s, def string) string {
+	if s != "" {
+		return s
+	}
+	return def
+}
+
 // BuildManifest derives a deterministic secret-free DeploymentManifest from a validated Profile.
-func BuildManifest(p *profile.Profile) (*DeploymentManifest, error) {
+func BuildManifest(p *profile.Profile) *DeploymentManifest {
 	if p == nil {
-		return nil, nil
+		return nil
 	}
 	sites := make(map[string]profile.Site, len(p.Sites))
 	for _, s := range p.Sites {
 		sites[s.ID] = s
 	}
 	authLANs := profile.AuthorizedLANs(p)
+	authRemoteLANs := profile.AuthorizedRemoteLANsBySite(p)
 	hubID := p.Hub.EffectiveIKEIdentity()
 
 	sharedIKEVer := 2
@@ -394,37 +414,17 @@ func BuildManifest(p *profile.Profile) (*DeploymentManifest, error) {
 	sharedStart := HubStartAction
 	sharedDPD := HubDPDAction
 	sharedClose := "none"
-	if p.Security != nil {
-		if p.Security.IKEVersion != nil {
-			sharedIKEVer = *p.Security.IKEVersion
-		}
-		if p.Security.IKEProposal != "" {
-			sharedIKE = p.Security.IKEProposal
-		}
-		if p.Security.ESPProposal != "" {
-			sharedESP = p.Security.ESPProposal
-		}
-		if p.Security.IKELifetimeSeconds != nil {
-			sharedIKELife = *p.Security.IKELifetimeSeconds
-		}
-		if p.Security.ChildLifetimeSeconds != nil {
-			sharedChildLife = *p.Security.ChildLifetimeSeconds
-		}
-		if p.Security.ChildLifetimeKB != nil {
-			sharedChildKB = *p.Security.ChildLifetimeKB
-		}
-		if p.Security.DPDDelaySeconds != nil {
-			sharedDPDDelay = *p.Security.DPDDelaySeconds
-		}
-		if p.Security.StartAction != "" {
-			sharedStart = p.Security.StartAction
-		}
-		if p.Security.DPDAction != "" {
-			sharedDPD = p.Security.DPDAction
-		}
-		if p.Security.CloseAction != "" {
-			sharedClose = p.Security.CloseAction
-		}
+	if s := p.Security; s != nil {
+		sharedIKEVer = derefOr(s.IKEVersion, sharedIKEVer)
+		sharedIKE = strOr(s.IKEProposal, sharedIKE)
+		sharedESP = strOr(s.ESPProposal, sharedESP)
+		sharedIKELife = derefOr(s.IKELifetimeSeconds, sharedIKELife)
+		sharedChildLife = derefOr(s.ChildLifetimeSeconds, sharedChildLife)
+		sharedChildKB = derefOr(s.ChildLifetimeKB, sharedChildKB)
+		sharedDPDDelay = derefOr(s.DPDDelaySeconds, sharedDPDDelay)
+		sharedStart = strOr(s.StartAction, sharedStart)
+		sharedDPD = strOr(s.DPDAction, sharedDPD)
+		sharedClose = strOr(s.CloseAction, sharedClose)
 	}
 
 	links := make([]Link, 0, len(p.SiteLinks))
@@ -436,113 +436,65 @@ func BuildManifest(p *profile.Profile) (*DeploymentManifest, error) {
 			for _, u := range site.Uplinks {
 				if u.ID == sl.UplinkID {
 					peerAddr = u.PublicEndpoint
-					if u.IKEIdentity != "" {
-						peerIKEID = u.IKEIdentity
-					} else {
-						peerIKEID = u.PublicEndpoint
-					}
+					peerIKEID = strOr(u.IKEIdentity, u.PublicEndpoint)
 					break
 				}
 			}
 		}
 
-		hubSource := p.Hub.PublicEndpoint
-		if sl.OuterPath.SourceIP != "" {
-			hubSource = sl.OuterPath.SourceIP
-		}
+		hubSource := strOr(sl.OuterPath.SourceIP, p.Hub.PublicEndpoint)
 		var gw *string
 		if sl.OuterPath.Gateway != "" {
 			v := sl.OuterPath.Gateway
 			gw = &v
 		}
-		routePrio := XFRMMetric
-		if sl.RoutePriority != nil {
-			routePrio = *sl.RoutePriority
-		}
-		policyPrio := 1000
-		if sl.OuterPath.PolicyPriority != nil {
-			policyPrio = *sl.OuterPath.PolicyPriority
-		}
-		selectorMode := sl.SelectorMode
-		if selectorMode == "" {
-			selectorMode = "exact"
-		}
-		ikeVer := sharedIKEVer
-		if sl.IKEVersion != nil {
-			ikeVer = *sl.IKEVersion
-		}
-		ikeProp := sl.IKEProposal
-		if ikeProp == "" {
-			ikeProp = sharedIKE
-		}
-		espProp := sl.ESPProposal
-		if espProp == "" {
-			espProp = sharedESP
-		}
-		startAction := sl.StartAction
-		if startAction == "" {
-			startAction = sharedStart
-		}
-		dpdAction := sl.DPDAction
-		if dpdAction == "" {
-			dpdAction = sharedDPD
-		}
-		closeAction := sl.CloseAction
-		if closeAction == "" {
-			closeAction = sharedClose
-		}
 
-		localTS := profile.AuthorizedRemoteLANs(p, site.ID)
+		localTS := slices.Clone(authRemoteLANs[site.ID])
 		if len(localTS) == 0 {
-			if sl.TunnelLocalCIDR != "" {
-				if pfx, err := netip.ParsePrefix(sl.TunnelLocalCIDR); err == nil && pfx.Addr().Is4() {
-					localTS = []string{pfx.Masked().String()}
-				}
-			}
-			if len(localTS) == 0 {
+			if sub := (Link{TunnelLocalCIDR: sl.TunnelLocalCIDR}).TunnelSubnet(); sub != "" {
+				localTS = []string{sub}
+			} else {
 				localTS = []string{hubSource + "/32"}
 			}
 		}
 
 		links = append(links, Link{
-			SiteID:         site.ID,
-			IfID:           sl.IfID,
-			WAN:            sl.OuterPath.Interface,
-			Source:         hubSource,
-			Gateway:        gw,
-			Peer:           peerAddr,
-			LocalID:        hubID,
-			RemoteID:       peerIKEID,
+			SiteID:          site.ID,
+			IfID:            sl.IfID,
+			WAN:             sl.OuterPath.Interface,
+			Source:          hubSource,
+			Gateway:         gw,
+			Peer:            peerAddr,
+			LocalID:         hubID,
+			RemoteID:        peerIKEID,
 			LocalTS:         localTS,
 			RemoteTS:        slices.Clone(authLANs[site.ID]),
-			IKEVersion:      ikeVer,
-			IKEProposal:     ikeProp,
-			ESPProposal:    espProp,
+			IKEVersion:      derefOr(sl.IKEVersion, sharedIKEVer),
+			IKEProposal:     strOr(sl.IKEProposal, sharedIKE),
+			ESPProposal:     strOr(sl.ESPProposal, sharedESP),
 			IKELifetime:     sharedIKELife,
 			ChildLifetime:   sharedChildLife,
 			ChildLifetimeKB: sharedChildKB,
 			DPDDelay:        sharedDPDDelay,
-			RoutePriority:  routePrio,
-			SelectorMode:   selectorMode,
-			StartAction:    startAction,
-			DPDAction:      dpdAction,
-			CloseAction:    closeAction,
-			RouteTable:     sl.OuterPath.RouteTable,
-			PolicyPriority:  policyPrio,
+			RoutePriority:   derefOr(sl.RoutePriority, XFRMMetric),
+			SelectorMode:    strOr(sl.SelectorMode, "exact"),
+			StartAction:     strOr(sl.StartAction, sharedStart),
+			DPDAction:       strOr(sl.DPDAction, sharedDPD),
+			CloseAction:     strOr(sl.CloseAction, sharedClose),
+			RouteTable:      sl.OuterPath.RouteTable,
+			PolicyPriority:  derefOr(sl.OuterPath.PolicyPriority, 1000),
 			LinkID:          sl.KeyID(),
 			ISPLabel:        sl.OuterPath.ISPLabel,
 			TunnelLocalCIDR: sl.TunnelLocalCIDR,
 		})
 	}
 
-	sort.Slice(links, func(i, j int) bool {
-		if links[i].SiteID != links[j].SiteID {
-			return links[i].SiteID < links[j].SiteID
-		}
-		if links[i].RoutePriority != links[j].RoutePriority {
-			return links[i].RoutePriority < links[j].RoutePriority
-		}
-		return links[i].IfID < links[j].IfID
+	slices.SortFunc(links, func(a, b Link) int {
+		return cmp.Or(
+			cmp.Compare(a.SiteID, b.SiteID),
+			cmp.Compare(a.RoutePriority, b.RoutePriority),
+			cmp.Compare(a.IfID, b.IfID),
+		)
 	})
 
 	pairs := profile.AuthorizedPairs(p)
@@ -566,59 +518,94 @@ func BuildManifest(p *profile.Profile) (*DeploymentManifest, error) {
 		EventID:      p.Event.ID,
 		Links:        links,
 		ForwardRules: rules,
-	}, nil
+	}
+}
+
+type kv struct {
+	k string
+	v any
+}
+
+func pairsToMap(pairs []kv) map[string]any {
+	out := make(map[string]any, len(pairs))
+	for _, p := range pairs {
+		out[p.k] = p.v
+	}
+	return out
+}
+
+func writeSwanctlPairs(b *strings.Builder, indent string, pairs []kv) {
+	for _, p := range pairs {
+		if list, ok := p.v.([]string); ok {
+			fmt.Fprintf(b, "%s%s = %s\n", indent, p.k, strings.Join(list, ", "))
+		} else {
+			fmt.Fprintf(b, "%s%s = %v\n", indent, p.k, p.v)
+		}
+	}
+}
+
+func linkIKEPairs(l Link) []kv {
+	ver := l.EffectiveIKEVersion()
+	pairs := []kv{
+		{"version", fmt.Sprintf("%d", ver)},
+		{"local_addrs", []string{l.Source}},
+		{"remote_addrs", []string{l.Peer}},
+		{"proposals", []string{l.SwanctlIKEProposal()}},
+	}
+	if ver == 1 {
+		return append(pairs,
+			kv{"aggressive", "no"},
+			kv{"reauth_time", fmt.Sprintf("%ds", l.IKELifetime)},
+			kv{"dpd_delay", fmt.Sprintf("%ds", l.DPDDelay)},
+			kv{"mobike", "no"},
+			kv{"encap", "no"},
+			kv{"unique", "replace"},
+		)
+	}
+	return append(pairs,
+		kv{"reauth_time", "0"},
+		kv{"rekey_time", fmt.Sprintf("%ds", l.IKELifetime)},
+		kv{"dpd_delay", fmt.Sprintf("%ds", l.DPDDelay)},
+		kv{"mobike", "no"},
+		kv{"encap", "yes"},
+	)
+}
+
+func childSpecPairs(l Link, spec ChildSpec) []kv {
+	pairs := []kv{
+		{"mode", "tunnel"},
+		{"local_ts", spec.LocalTS},
+		{"remote_ts", spec.RemoteTS},
+		{"esp_proposals", []string{l.ESPProposal}},
+		{"if_id_in", fmt.Sprintf("%d", l.IfID)},
+		{"if_id_out", fmt.Sprintf("%d", l.IfID)},
+		{"life_time", fmt.Sprintf("%ds", l.ChildLifetime)},
+		{"rekey_time", fmt.Sprintf("%ds", ChildRekeySeconds(l.ChildLifetime))},
+	}
+	if l.ChildLifetimeKB > 0 {
+		lifeBytes := uint64(l.ChildLifetimeKB) * 1024
+		pairs = append(pairs,
+			kv{"life_bytes", fmt.Sprintf("%d", lifeBytes)},
+			kv{"rekey_bytes", fmt.Sprintf("%d", max(lifeBytes*9/10, 1))},
+		)
+	}
+	return append(pairs,
+		kv{"start_action", l.StartAction},
+		kv{"dpd_action", l.DPDAction},
+		kv{"close_action", l.CloseAction},
+	)
 }
 
 // ConnectionSettings returns the strongSwan VICI / swanctl settings map for a link.
 func ConnectionSettings(l Link) map[string]any {
 	children := make(map[string]any)
 	for _, spec := range l.ChildSpecs() {
-		ch := map[string]any{
-			"mode":          "tunnel",
-			"local_ts":      spec.LocalTS,
-			"remote_ts":     spec.RemoteTS,
-			"esp_proposals": []string{l.ESPProposal},
-			"if_id_in":      fmt.Sprintf("%d", l.IfID),
-			"if_id_out":     fmt.Sprintf("%d", l.IfID),
-			"life_time":     fmt.Sprintf("%ds", l.ChildLifetime),
-			"rekey_time":    fmt.Sprintf("%ds", ChildRekeySeconds(l.ChildLifetime)),
-			"start_action":  l.StartAction,
-			"dpd_action":    l.DPDAction,
-			"close_action":  l.CloseAction,
-		}
-		if l.ChildLifetimeKB > 0 {
-			lifeBytes := uint64(l.ChildLifetimeKB) * 1024
-			rekeyBytes := lifeBytes * 9 / 10
-			if rekeyBytes < 1 {
-				rekeyBytes = 1
-			}
-			ch["life_bytes"] = fmt.Sprintf("%d", lifeBytes)
-			ch["rekey_bytes"] = fmt.Sprintf("%d", rekeyBytes)
-		}
-		children[spec.Name] = ch
+		children[spec.Name] = pairsToMap(childSpecPairs(l, spec))
 	}
-	ver := l.EffectiveIKEVersion()
-	conn := map[string]any{
-		"version":      fmt.Sprintf("%d", ver),
-		"local_addrs":  []string{l.Source},
-		"remote_addrs": []string{l.Peer},
-		"proposals":    []string{l.SwanctlIKEProposal()},
-		"dpd_delay":    fmt.Sprintf("%ds", l.DPDDelay),
-		"mobike":       "no",
-		"local":        map[string]any{"auth": "psk", "id": l.LocalID},
-		"remote":       map[string]any{"auth": "psk", "id": l.RemoteID},
-		"children":     children,
-	}
-	if ver == 1 {
-		conn["aggressive"] = "no"
-		conn["reauth_time"] = fmt.Sprintf("%ds", l.IKELifetime)
-		conn["encap"] = "no"
-		conn["unique"] = "replace"
-	} else {
-		conn["reauth_time"] = "0"
-		conn["rekey_time"] = fmt.Sprintf("%ds", l.IKELifetime)
-		conn["encap"] = "yes"
-	}
+	conn := pairsToMap(linkIKEPairs(l))
+	conn["local"] = map[string]any{"auth": "psk", "id": l.LocalID}
+	conn["remote"] = map[string]any{"auth": "psk", "id": l.RemoteID}
+	conn["children"] = children
 	return conn
 }
 
@@ -628,67 +615,25 @@ func SwanctlConfig(m *DeploymentManifest, keys map[string][]byte) string {
 	b.WriteString("connections {\n")
 	if m != nil {
 		for _, l := range m.Links {
-			ver := l.EffectiveIKEVersion()
 			fmt.Fprintf(&b, "    %s {\n", l.Name())
-			fmt.Fprintf(&b, "        version = %d\n", ver)
-			fmt.Fprintf(&b, "        local_addrs = %s\n", l.Source)
-			fmt.Fprintf(&b, "        remote_addrs = %s\n", l.Peer)
-			fmt.Fprintf(&b, "        proposals = %s\n", l.SwanctlIKEProposal())
-			if ver == 1 {
-				fmt.Fprintf(&b, "        aggressive = no\n")
-				fmt.Fprintf(&b, "        reauth_time = %ds\n", l.IKELifetime)
-				fmt.Fprintf(&b, "        dpd_delay = %ds\n", l.DPDDelay)
-				fmt.Fprintf(&b, "        mobike = no\n")
-				fmt.Fprintf(&b, "        encap = no\n")
-				fmt.Fprintf(&b, "        unique = replace\n")
-			} else {
-				fmt.Fprintf(&b, "        reauth_time = 0\n")
-				fmt.Fprintf(&b, "        rekey_time = %ds\n", l.IKELifetime)
-				fmt.Fprintf(&b, "        dpd_delay = %ds\n", l.DPDDelay)
-				fmt.Fprintf(&b, "        mobike = no\n")
-				fmt.Fprintf(&b, "        encap = yes\n")
-			}
+			writeSwanctlPairs(&b, "        ", linkIKEPairs(l))
 			fmt.Fprintf(&b, "        local {\n            auth = psk\n            id = %s\n        }\n", l.LocalID)
 			fmt.Fprintf(&b, "        remote {\n            auth = psk\n            id = %s\n        }\n", l.RemoteID)
 			b.WriteString("        children {\n")
 			for _, spec := range l.ChildSpecs() {
 				fmt.Fprintf(&b, "            %s {\n", spec.Name)
-				fmt.Fprintf(&b, "                mode = tunnel\n")
-				fmt.Fprintf(&b, "                local_ts = %s\n", strings.Join(spec.LocalTS, ", "))
-				fmt.Fprintf(&b, "                remote_ts = %s\n", strings.Join(spec.RemoteTS, ", "))
-				fmt.Fprintf(&b, "                esp_proposals = %s\n", l.ESPProposal)
-				fmt.Fprintf(&b, "                if_id_in = %d\n", l.IfID)
-				fmt.Fprintf(&b, "                if_id_out = %d\n", l.IfID)
-				fmt.Fprintf(&b, "                life_time = %ds\n", l.ChildLifetime)
-				fmt.Fprintf(&b, "                rekey_time = %ds\n", ChildRekeySeconds(l.ChildLifetime))
-				if l.ChildLifetimeKB > 0 {
-					lifeBytes := uint64(l.ChildLifetimeKB) * 1024
-					rekeyBytes := lifeBytes * 9 / 10
-					if rekeyBytes < 1 {
-						rekeyBytes = 1
-					}
-					fmt.Fprintf(&b, "                life_bytes = %d\n", lifeBytes)
-					fmt.Fprintf(&b, "                rekey_bytes = %d\n", rekeyBytes)
-				}
-				fmt.Fprintf(&b, "                start_action = %s\n", l.StartAction)
-				fmt.Fprintf(&b, "                dpd_action = %s\n", l.DPDAction)
-				fmt.Fprintf(&b, "                close_action = %s\n", l.CloseAction)
+				writeSwanctlPairs(&b, "                ", childSpecPairs(l, spec))
 				b.WriteString("            }\n")
 			}
-			b.WriteString("        }\n")
-			b.WriteString("    }\n")
+			b.WriteString("        }\n    }\n")
 		}
 	}
-	b.WriteString("}\n")
-	b.WriteString("secrets {\n")
+	b.WriteString("}\nsecrets {\n")
 	if m != nil && keys != nil {
 		for _, l := range m.Links {
 			if raw, ok := keys[l.KeyID()]; ok {
-				fmt.Fprintf(&b, "    ike-%s {\n", l.Name())
-				fmt.Fprintf(&b, "        id-1 = %s\n", l.LocalID)
-				fmt.Fprintf(&b, "        id-2 = %s\n", l.RemoteID)
-				fmt.Fprintf(&b, "        secret = 0x%s\n", hex.EncodeToString(raw))
-				b.WriteString("    }\n")
+				fmt.Fprintf(&b, "    ike-%s {\n        id-1 = %s\n        id-2 = %s\n        secret = 0x%s\n    }\n",
+					l.Name(), l.LocalID, l.RemoteID, hex.EncodeToString(raw))
 			}
 		}
 	}
@@ -716,16 +661,8 @@ func NFTConfig(m *DeploymentManifest, token string, guarded []string, interfaces
 			}
 		}
 	}
-	names := make([]string, 0, len(nameSet))
-	for n := range nameSet {
-		names = append(names, n)
-	}
-	sort.Strings(names)
-	networks := make([]string, 0, len(netSet))
-	for c := range netSet {
-		networks = append(networks, c)
-	}
-	sort.Strings(networks)
+	names := slices.Sorted(maps.Keys(nameSet))
+	networks := slices.Sorted(maps.Keys(netSet))
 
 	var b strings.Builder
 	fmt.Fprintf(&b, "table ip %s {\n", Table)
@@ -737,7 +674,7 @@ func NFTConfig(m *DeploymentManifest, token string, guarded []string, interfaces
 		for _, l := range links {
 			quotedNames = append(quotedNames, fmt.Sprintf("%q", l.Name()))
 		}
-		sort.Strings(quotedNames)
+		slices.Sort(quotedNames)
 		ifaceSet := strings.Join(quotedNames, ", ")
 		fmt.Fprintf(&b, "        iifname { %s } tcp flags syn / syn,rst tcp option maxseg size set 1360\n", ifaceSet)
 		fmt.Fprintf(&b, "        oifname { %s } tcp flags syn / syn,rst tcp option maxseg size set 1360\n", ifaceSet)
@@ -813,10 +750,7 @@ func ExternalBackup(p *profile.Profile) map[string]any {
 
 // Render produces the offline manifest and secret-free configuration preview.
 func Render(p *profile.Profile) (map[string]any, error) {
-	m, err := BuildManifest(p)
-	if err != nil {
-		return nil, err
-	}
+	m := BuildManifest(p)
 	swan := SwanctlConfig(m, nil)
 	nft := NFTConfig(m, "preview", nil, nil, nil)
 	return map[string]any{
@@ -864,9 +798,9 @@ func ResourceDiff(before, target *DeploymentManifest) map[string]any {
 			update = append(update, name)
 		}
 	}
-	sort.Strings(add)
-	sort.Strings(remove)
-	sort.Strings(update)
+	slices.Sort(add)
+	slices.Sort(remove)
+	slices.Sort(update)
 
 	var prevSHA any
 	if before != nil {

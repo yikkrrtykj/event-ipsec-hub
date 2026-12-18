@@ -264,23 +264,7 @@ func MergeSyncedProfileYAML(sourceYAML, targetYAML string) (string, map[string]a
 		if srcCIDR != "" && srcCIDRBySite[sid] == "" {
 			srcCIDRBySite[sid] = srcCIDR
 		}
-		if tm != nil {
-			if tCIDR := stringField(tm, "tunnel_local_cidr"); tCIDR != "" {
-				sm["tunnel_local_cidr"] = tCIDR
-				preservedCIDRs[sid] = tCIDR
-				assignedCIDRBySite[sid] = tCIDR
-			} else if srcCIDR != "" {
-				if shifted, pref, ok := shiftBackupTunnelCIDR(srcCIDR, usedPrefixes); ok {
-					sm["tunnel_local_cidr"] = shifted
-					usedPrefixes = append(usedPrefixes, pref)
-					shiftedCIDRs[sid] = shifted
-					assignedCIDRBySite[sid] = shifted
-					warnings = append(warnings, fmt.Sprintf("Site %s is new on backup: assigned %s as backup /30 tunnel IP.", sid, shifted))
-				}
-			} else {
-				delete(sm, "tunnel_local_cidr")
-			}
-		} else if srcCIDR != "" {
+		assignShifted := func() {
 			if shifted, pref, ok := shiftBackupTunnelCIDR(srcCIDR, usedPrefixes); ok {
 				sm["tunnel_local_cidr"] = shifted
 				usedPrefixes = append(usedPrefixes, pref)
@@ -288,6 +272,19 @@ func MergeSyncedProfileYAML(sourceYAML, targetYAML string) (string, map[string]a
 				assignedCIDRBySite[sid] = shifted
 				warnings = append(warnings, fmt.Sprintf("Site %s is new on backup: assigned %s as backup /30 tunnel IP.", sid, shifted))
 			}
+		}
+		if tm != nil {
+			if tCIDR := stringField(tm, "tunnel_local_cidr"); tCIDR != "" {
+				sm["tunnel_local_cidr"] = tCIDR
+				preservedCIDRs[sid] = tCIDR
+				assignedCIDRBySite[sid] = tCIDR
+			} else if srcCIDR != "" {
+				assignShifted()
+			} else {
+				delete(sm, "tunnel_local_cidr")
+			}
+		} else if srcCIDR != "" {
+			assignShifted()
 		}
 		newLinks = append(newLinks, sm)
 	}
@@ -348,22 +345,18 @@ func (s *Server) handleSyncProfileToPeer(w http.ResponseWriter, r *http.Request,
 		SyncPSKs  *bool  `json:"sync_psks"`
 		ApplyLive bool   `json:"apply_live"`
 	}
-	if err := decodeJSONBody(r, &req); err != nil {
-		writeJSONResp(w, http.StatusBadRequest, map[string]any{"error": "Invalid JSON."})
+	if !decodeReq(w, r, &req) {
 		return
 	}
-	syncPSKs := true
-	if req.SyncPSKs != nil {
-		syncPSKs = *req.SyncPSKs
-	}
+	syncPSKs := req.SyncPSKs == nil || *req.SyncPSKs
 
 	peerCfg, err := s.loadPeerHubConfig()
 	if err != nil {
-		writeJSONResp(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	if !peerCfg.Enabled || strings.TrimSpace(peerCfg.PeerURL) == "" || len(peerCfg.SharedToken) < 32 {
-		writeJSONResp(w, http.StatusBadRequest, map[string]any{"error": "Dual-hub linking must be configured and enabled before syncing."})
+	if !peerCfg.isConfiguredAndEnabled() {
+		writeErr(w, http.StatusBadRequest, "Dual-hub linking must be configured and enabled before syncing.")
 		return
 	}
 
@@ -371,24 +364,19 @@ func (s *Server) handleSyncProfileToPeer(w http.ResponseWriter, r *http.Request,
 	if strings.TrimSpace(req.ProfileID) != "" {
 		rec, _, err := s.loadStoredProfile(req.ProfileID)
 		if err != nil {
-			writeJSONResp(w, http.StatusNotFound, map[string]any{"error": err.Error()})
+			writeErr(w, http.StatusNotFound, err.Error())
 			return
 		}
 		srcRec = rec
 	} else {
-		active, all := s.findActiveProfile()
-		if active != nil {
-			srcRec = active
-		} else if len(all) > 0 {
-			srcRec = &all[0]
-		}
+		srcRec = s.resolveTargetProfile()
 	}
 	if srcRec == nil {
-		writeJSONResp(w, http.StatusBadRequest, map[string]any{"error": "No saved profile on this gateway to sync."})
+		writeErr(w, http.StatusBadRequest, "No saved profile on this gateway to sync.")
 		return
 	}
 
-	parsed, err := profile.ParseProfile([]byte(srcRec.YAMLContent))
+	parsed, err := s.parseProfileCached(srcRec.YAMLContent)
 	if err != nil {
 		writeJSONResp(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
 		return
@@ -501,22 +489,13 @@ func (s *Server) handlePeerSyncReceiveProfile(w http.ResponseWriter, r *http.Req
 		SourceHubID string               `json:"source_hub_id"`
 		Operator    string               `json:"operator"`
 	}
-	if err := decodeJSONBody(r, &req); err != nil {
-		writeJSONResp(w, http.StatusBadRequest, map[string]any{"error": "Invalid JSON."})
+	if !decodeReq(w, r, &req) {
 		return
 	}
 
-	active, all := s.findActiveProfile()
-	var targetRec *storage.ProfileRecord
-	if active != nil {
-		targetRec = active
-	} else if len(all) > 0 {
-		targetRec = &all[0]
-	}
+	targetRec := s.resolveTargetProfile()
 	if targetRec == nil {
-		writeJSONResp(w, http.StatusBadRequest, map[string]any{
-			"error": "Backup gateway has no saved profile yet; open VPN Tunnels on the backup gateway and save its own Public IP once before syncing.",
-		})
+		writeErr(w, http.StatusBadRequest, "Backup gateway has no saved profile yet; open VPN Tunnels on the backup gateway and save its own Public IP once before syncing.")
 		return
 	}
 

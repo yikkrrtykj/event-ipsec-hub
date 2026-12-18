@@ -54,10 +54,7 @@ func TestMultiOBIsolationAndHillstoneModes(t *testing.T) {
 	if err != nil {
 		t.Fatalf("load multi-ob: %v", err)
 	}
-	m, err := BuildManifest(p)
-	if err != nil {
-		t.Fatalf("build manifest: %v", err)
-	}
+	m := BuildManifest(p)
 	if len(m.Links) != 3 {
 		t.Fatalf("expected 3 links, got %d", len(m.Links))
 	}
@@ -139,10 +136,7 @@ backup:
 	if err != nil {
 		t.Fatalf("parse single-site profile: %v", err)
 	}
-	m, err := BuildManifest(p)
-	if err != nil {
-		t.Fatalf("build single-site manifest: %v", err)
-	}
+	m := BuildManifest(p)
 	if len(m.Links) != 1 {
 		t.Fatalf("expected 1 link, got %d", len(m.Links))
 	}
@@ -210,10 +204,7 @@ backup:
 	if err != nil {
 		t.Fatalf("parse IKEv1 profile: %v", err)
 	}
-	m, err := BuildManifest(p)
-	if err != nil {
-		t.Fatalf("build IKEv1 manifest: %v", err)
-	}
+	m := BuildManifest(p)
 	swan := SwanctlConfig(m, nil)
 	for _, want := range []string{
 		"version = 1",
@@ -234,10 +225,7 @@ backup:
 	}
 	two := 2
 	p.Security.IKEVersion = &two
-	m2, err := BuildManifest(p)
-	if err != nil {
-		t.Fatalf("build IKEv2 manifest: %v", err)
-	}
+	m2 := BuildManifest(p)
 	if _, hasUnique := ConnectionSettings(m2.Links[0])["unique"]; hasUnique {
 		t.Fatal("expected IKEv2 ConnectionSettings not to set unique")
 	}

@@ -48,7 +48,7 @@ func (h *OSHost) Probe() (map[string]string, error) {
 	if err != nil {
 		return nil, secureio.Stop("Could not read /etc/os-release.")
 	}
-	fields := parseOSRelease(string(raw))
+	fields := ParseOSRelease(string(raw))
 	if fields["ID"] != "ubuntu" || fields["VERSION_ID"] != "24.04" {
 		return nil, secureio.Stop("Only Ubuntu 24.04 is supported.")
 	}
@@ -114,16 +114,6 @@ func (h *OSHost) AssertPrivateDaemon(pid int) error {
 		}
 	}
 	return secureio.Stop("The running strongSwan process does not use the project configuration.")
-}
-
-func parseOSRelease(text string) map[string]string {
-	out := make(map[string]string)
-	for _, line := range strings.Split(text, "\n") {
-		if k, v, ok := strings.Cut(strings.TrimSpace(line), "="); ok {
-			out[k] = strings.Trim(v, `"'`)
-		}
-	}
-	return out
 }
 
 func lookPathIn(name, pathEnv string) (string, error) {

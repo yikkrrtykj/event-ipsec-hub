@@ -170,6 +170,7 @@ CREATE TABLE IF NOT EXISTS secrets_meta (
     sha256 TEXT NOT NULL,
     updated_at INTEGER NOT NULL
 );
+CREATE INDEX IF NOT EXISTS idx_secrets_meta_site ON secrets_meta(site_id, updated_at DESC);
 
 CREATE TABLE IF NOT EXISTS metric_samples (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -343,6 +344,23 @@ func (s *Store) Close() error {
 	return s.db.Close()
 }
 
+func queryAll[T any](db *sql.DB, scan func(*sql.Rows) (T, error), query string, args ...any) ([]T, error) {
+	rows, err := db.Query(query, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make([]T, 0)
+	for rows.Next() {
+		item, err := scan(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, item)
+	}
+	return out, rows.Err()
+}
+
 func (s *Store) seedDefaultAlertRules() error {
 	now := time.Now().UnixMilli()
 	defaults := []AlertRule{
@@ -354,17 +372,21 @@ func (s *Store) seedDefaultAlertRules() error {
 		{ID: "xfrm_err", Name: "IpsecXfrmErrorSpike", Enabled: true, Severity: "warning", Metric: "l3_xfrm_err_delta", Threshold: 1, CooldownSeconds: 120},
 		{ID: "frequent_rekey", Name: "IpsecFrequentRekey", Enabled: true, Severity: "warning", Metric: "l2_rekeys_10m", Threshold: 3, CooldownSeconds: 300},
 	}
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
 	for _, r := range defaults {
-		_, err := s.db.Exec(
+		if _, err := tx.Exec(
 			`INSERT OR IGNORE INTO alert_rules (id, name, enabled, severity, metric, threshold, cooldown_seconds, silenced_until_ms, updated_at)
 			 VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?)`,
 			r.ID, r.Name, boolToInt(r.Enabled), r.Severity, r.Metric, r.Threshold, r.CooldownSeconds, now,
-		)
-		if err != nil {
+		); err != nil {
 			return err
 		}
 	}
-	return nil
+	return tx.Commit()
 }
 
 func boolToInt(b bool) int {
@@ -438,61 +460,53 @@ func (s *Store) SetActiveProfile(id string) error {
 	return tx.Commit()
 }
 
-func (s *Store) GetProfile(id string) (*ProfileRecord, error) {
-	row := s.db.QueryRow(`SELECT id, name, yaml_content, sha256, active, hub_role, outer_probe_targets_json, updated_at FROM profiles WHERE id = ?`, id)
-	var rec ProfileRecord
-	var active int
-	if err := row.Scan(&rec.ID, &rec.Name, &rec.YAMLContent, &rec.SHA256, &active, &rec.HubRole, &rec.OuterProbeTargets, &rec.UpdatedAt); err != nil {
-		if err == sql.ErrNoRows {
-			return nil, nil
-		}
-		return nil, err
-	}
-	rec.Active = active != 0
-	return &rec, nil
+type scanner interface {
+	Scan(dest ...any) error
 }
 
-func (s *Store) ListProfiles() ([]ProfileRecord, error) {
-	rows, err := s.db.Query(`SELECT id, name, yaml_content, sha256, active, hub_role, outer_probe_targets_json, updated_at FROM profiles ORDER BY active DESC, updated_at DESC`)
+func scanProfile(sc scanner) (ProfileRecord, error) {
+	var rec ProfileRecord
+	var active int
+	err := sc.Scan(&rec.ID, &rec.Name, &rec.YAMLContent, &rec.SHA256, &active, &rec.HubRole, &rec.OuterProbeTargets, &rec.UpdatedAt)
+	rec.Active = active != 0
+	return rec, err
+}
+
+func (s *Store) getProfileWhere(where string, args ...any) (*ProfileRecord, error) {
+	rec, err := scanProfile(s.db.QueryRow(
+		`SELECT id, name, yaml_content, sha256, active, hub_role, outer_probe_targets_json, updated_at FROM profiles WHERE `+where, args...,
+	))
+	if err == sql.ErrNoRows {
+		return nil, nil
+	}
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
-	var out []ProfileRecord
-	for rows.Next() {
-		var rec ProfileRecord
-		var active int
-		if err := rows.Scan(&rec.ID, &rec.Name, &rec.YAMLContent, &rec.SHA256, &active, &rec.HubRole, &rec.OuterProbeTargets, &rec.UpdatedAt); err != nil {
-			return nil, err
-		}
-		rec.Active = active != 0
-		out = append(out, rec)
-	}
-	return out, rows.Err()
+	return &rec, nil
+}
+
+func (s *Store) GetProfile(id string) (*ProfileRecord, error) {
+	return s.getProfileWhere("id = ?", id)
+}
+
+func (s *Store) GetActiveProfile() (*ProfileRecord, error) {
+	return s.getProfileWhere("active = 1 ORDER BY updated_at DESC LIMIT 1")
+}
+
+func (s *Store) ListProfiles() ([]ProfileRecord, error) {
+	return queryAll(s.db, func(r *sql.Rows) (ProfileRecord, error) { return scanProfile(r) },
+		`SELECT id, name, yaml_content, sha256, active, hub_role, outer_probe_targets_json, updated_at FROM profiles ORDER BY active DESC, updated_at DESC`)
 }
 
 func (s *Store) ListRevisions(profileID string, limit int) ([]ProfileRevision, error) {
 	if limit <= 0 {
 		limit = 20
 	}
-	rows, err := s.db.Query(
-		`SELECT id, profile_id, yaml_content, sha256, operator, note, created_at
-		 FROM profile_revisions WHERE profile_id = ? ORDER BY created_at DESC, id DESC LIMIT ?`,
-		profileID, limit,
-	)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	var out []ProfileRevision
-	for rows.Next() {
+	return queryAll(s.db, func(rows *sql.Rows) (ProfileRevision, error) {
 		var r ProfileRevision
-		if err := rows.Scan(&r.ID, &r.ProfileID, &r.YAMLContent, &r.SHA256, &r.Operator, &r.Note, &r.CreatedAt); err != nil {
-			return nil, err
-		}
-		out = append(out, r)
-	}
-	return out, rows.Err()
+		err := rows.Scan(&r.ID, &r.ProfileID, &r.YAMLContent, &r.SHA256, &r.Operator, &r.Note, &r.CreatedAt)
+		return r, err
+	}, `SELECT id, profile_id, yaml_content, sha256, operator, note, created_at FROM profile_revisions WHERE profile_id = ? ORDER BY created_at DESC, id DESC LIMIT ?`, profileID, limit)
 }
 
 func (s *Store) UpsertSecretMeta(meta SecretMeta) error {
@@ -506,103 +520,173 @@ func (s *Store) UpsertSecretMeta(meta SecretMeta) error {
 }
 
 func (s *Store) ListSecretsMeta() ([]SecretMeta, error) {
-	rows, err := s.db.Query(`SELECT ref, site_id, sha256, updated_at FROM secrets_meta ORDER BY ref ASC`)
+	return queryAll(s.db, func(rows *sql.Rows) (SecretMeta, error) {
+		var m SecretMeta
+		return m, rows.Scan(&m.Ref, &m.SiteID, &m.SHA256, &m.UpdatedAt)
+	}, `SELECT ref, site_id, sha256, updated_at FROM secrets_meta ORDER BY ref ASC`)
+}
+
+func (s *Store) FindSecretMetaBySite(siteID string) (*SecretMeta, error) {
+	var m SecretMeta
+	err := s.db.QueryRow(`SELECT ref, site_id, sha256, updated_at FROM secrets_meta WHERE site_id = ? ORDER BY updated_at DESC, ref ASC LIMIT 1`, siteID).
+		Scan(&m.Ref, &m.SiteID, &m.SHA256, &m.UpdatedAt)
+	if err == sql.ErrNoRows {
+		return nil, nil
+	}
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
-	var out []SecretMeta
-	for rows.Next() {
-		var m SecretMeta
-		if err := rows.Scan(&m.Ref, &m.SiteID, &m.SHA256, &m.UpdatedAt); err != nil {
-			return nil, err
-		}
-		out = append(out, m)
-	}
-	return out, rows.Err()
+	return &m, nil
 }
 
-func (s *Store) InsertMetricSample(m MetricSample) error {
-	if m.TsMs <= 0 {
-		m.TsMs = time.Now().UnixMilli()
-	}
-	_, err := s.db.Exec(
-		`INSERT INTO metric_samples (
-			ts_ms, event_id, hub_id, site_id, link_id, isp_label,
-			l1_outer_state, l1_outer_rtt_ms, l1_outer_loss, l1_mode,
-			l2_ike_state, l2_child_state, l2_rekeys_10m,
-			l3_rx_bps, l3_tx_bps, l3_rx_bytes, l3_tx_bytes, l3_xfrm_err_delta, l3_nft_drop_delta,
-			l4_udp_state, l4_udp_rtt_ms, l4_udp_p95_ms, l4_udp_loss,
-			root_cause, root_detail
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+const insertMetricSQL = `INSERT INTO metric_samples (
+	ts_ms, event_id, hub_id, site_id, link_id, isp_label,
+	l1_outer_state, l1_outer_rtt_ms, l1_outer_loss, l1_mode,
+	l2_ike_state, l2_child_state, l2_rekeys_10m,
+	l3_rx_bps, l3_tx_bps, l3_rx_bytes, l3_tx_bytes, l3_xfrm_err_delta, l3_nft_drop_delta,
+	l4_udp_state, l4_udp_rtt_ms, l4_udp_p95_ms, l4_udp_loss,
+	root_cause, root_detail
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+
+const selectMetricCols = `id, ts_ms, event_id, hub_id, site_id, link_id, isp_label,
+	l1_outer_state, l1_outer_rtt_ms, l1_outer_loss, l1_mode,
+	l2_ike_state, l2_child_state, l2_rekeys_10m,
+	l3_rx_bps, l3_tx_bps, l3_rx_bytes, l3_tx_bytes, l3_xfrm_err_delta, l3_nft_drop_delta,
+	l4_udp_state, l4_udp_rtt_ms, l4_udp_p95_ms, l4_udp_loss,
+	root_cause, root_detail`
+
+func metricInsertArgs(m MetricSample) []any {
+	return []any{
 		m.TsMs, m.EventID, m.HubID, m.SiteID, m.LinkID, m.ISPLabel,
 		m.L1OuterState, m.L1OuterRTTMs, m.L1OuterLoss, m.L1Mode,
 		m.L2IKEState, m.L2ChildState, m.L2Rekeys10m,
 		m.L3RxBps, m.L3TxBps, m.L3RxBytes, m.L3TxBytes, m.L3XFRMErrDelta, m.L3NFTDropDelta,
 		m.L4UDPState, m.L4UDPRTTMs, m.L4UDPP95Ms, m.L4UDPLoss,
 		m.RootCause, m.RootDetail,
+	}
+}
+
+func scanMetricSample(rows *sql.Rows) (MetricSample, error) {
+	var m MetricSample
+	err := rows.Scan(
+		&m.ID, &m.TsMs, &m.EventID, &m.HubID, &m.SiteID, &m.LinkID, &m.ISPLabel,
+		&m.L1OuterState, &m.L1OuterRTTMs, &m.L1OuterLoss, &m.L1Mode,
+		&m.L2IKEState, &m.L2ChildState, &m.L2Rekeys10m,
+		&m.L3RxBps, &m.L3TxBps, &m.L3RxBytes, &m.L3TxBytes, &m.L3XFRMErrDelta, &m.L3NFTDropDelta,
+		&m.L4UDPState, &m.L4UDPRTTMs, &m.L4UDPP95Ms, &m.L4UDPLoss,
+		&m.RootCause, &m.RootDetail,
 	)
+	return m, err
+}
+
+func (s *Store) InsertMetricSample(m MetricSample) error {
+	if m.TsMs <= 0 {
+		m.TsMs = time.Now().UnixMilli()
+	}
+	_, err := s.db.Exec(insertMetricSQL, metricInsertArgs(m)...)
 	return err
+}
+
+func (s *Store) InsertMetricSamplesBatch(samples []MetricSample) error {
+	if len(samples) == 0 {
+		return nil
+	}
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	stmt, err := tx.Prepare(insertMetricSQL)
+	if err != nil {
+		return err
+	}
+	defer stmt.Close()
+	now := time.Now().UnixMilli()
+	for _, m := range samples {
+		if m.TsMs <= 0 {
+			m.TsMs = now
+		}
+		if _, err := stmt.Exec(metricInsertArgs(m)...); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
+}
+
+func metricSiteWindowFilter(siteID string, fromMs, toMs int64) (string, []any) {
+	if toMs <= 0 {
+		toMs = time.Now().UnixMilli() + 60_000
+	}
+	if siteID != "" {
+		return "site_id = ? AND ts_ms >= ? AND ts_ms <= ?", []any{siteID, fromMs, toMs}
+	}
+	return "ts_ms >= ? AND ts_ms <= ?", []any{fromMs, toMs}
 }
 
 func (s *Store) QueryMetricSamples(siteID string, fromMs, toMs int64, limit int) ([]MetricSample, error) {
 	if limit <= 0 || limit > 5000 {
 		limit = 1000
 	}
+	where, args := metricSiteWindowFilter(siteID, fromMs, toMs)
+	return queryAll(s.db, scanMetricSample,
+		"SELECT "+selectMetricCols+" FROM metric_samples WHERE "+where+" ORDER BY ts_ms ASC LIMIT ?",
+		append(args, limit)...)
+}
+
+func (s *Store) LatestMetricSamplesBySite(siteID string, fromMs, toMs int64) ([]MetricSample, error) {
+	where, args := metricSiteWindowFilter(siteID, fromMs, toMs)
+	q := `SELECT ` + selectMetricCols + ` FROM (
+		SELECT *, ROW_NUMBER() OVER (PARTITION BY site_id ORDER BY ts_ms DESC, id DESC) AS rn
+		FROM metric_samples WHERE ` + where + `
+	) WHERE rn = 1 ORDER BY site_id ASC`
+	return queryAll(s.db, scanMetricSample, q, args...)
+}
+
+func stateMinSQL(col string) string {
+	return "CASE MIN(CASE " + col + " WHEN 0 THEN 0 WHEN -1 THEN 1 ELSE 2 END) WHEN 0 THEN 0 WHEN 1 THEN -1 ELSE 1 END"
+}
+
+// QueryTimelineSamples returns raw metric samples when count <= maxPoints, or
+// SQLite time-bucketed aggregates preserving worst states and peak latency/loss for large windows.
+func (s *Store) QueryTimelineSamples(siteID string, fromMs, toMs int64, maxPoints int) ([]MetricSample, error) {
+	if maxPoints <= 0 || maxPoints > 5000 {
+		maxPoints = 600
+	}
 	if toMs <= 0 {
 		toMs = time.Now().UnixMilli() + 60_000
 	}
-	var (
-		rows *sql.Rows
-		err  error
-	)
-	if siteID != "" {
-		rows, err = s.db.Query(
-			`SELECT id, ts_ms, event_id, hub_id, site_id, link_id, isp_label,
-				l1_outer_state, l1_outer_rtt_ms, l1_outer_loss, l1_mode,
-				l2_ike_state, l2_child_state, l2_rekeys_10m,
-				l3_rx_bps, l3_tx_bps, l3_rx_bytes, l3_tx_bytes, l3_xfrm_err_delta, l3_nft_drop_delta,
-				l4_udp_state, l4_udp_rtt_ms, l4_udp_p95_ms, l4_udp_loss,
-				root_cause, root_detail
-			 FROM metric_samples
-			 WHERE site_id = ? AND ts_ms >= ? AND ts_ms <= ?
-			 ORDER BY ts_ms ASC LIMIT ?`,
-			siteID, fromMs, toMs, limit,
-		)
-	} else {
-		rows, err = s.db.Query(
-			`SELECT id, ts_ms, event_id, hub_id, site_id, link_id, isp_label,
-				l1_outer_state, l1_outer_rtt_ms, l1_outer_loss, l1_mode,
-				l2_ike_state, l2_child_state, l2_rekeys_10m,
-				l3_rx_bps, l3_tx_bps, l3_rx_bytes, l3_tx_bytes, l3_xfrm_err_delta, l3_nft_drop_delta,
-				l4_udp_state, l4_udp_rtt_ms, l4_udp_p95_ms, l4_udp_loss,
-				root_cause, root_detail
-			 FROM metric_samples
-			 WHERE ts_ms >= ? AND ts_ms <= ?
-			 ORDER BY ts_ms ASC LIMIT ?`,
-			fromMs, toMs, limit,
-		)
-	}
-	if err != nil {
+	where, args := metricSiteWindowFilter(siteID, fromMs, toMs)
+	var total int
+	if err := s.db.QueryRow("SELECT COUNT(*) FROM metric_samples WHERE "+where, args...).Scan(&total); err != nil {
 		return nil, err
 	}
-	defer rows.Close()
-	var out []MetricSample
-	for rows.Next() {
-		var m MetricSample
-		if err := rows.Scan(
-			&m.ID, &m.TsMs, &m.EventID, &m.HubID, &m.SiteID, &m.LinkID, &m.ISPLabel,
-			&m.L1OuterState, &m.L1OuterRTTMs, &m.L1OuterLoss, &m.L1Mode,
-			&m.L2IKEState, &m.L2ChildState, &m.L2Rekeys10m,
-			&m.L3RxBps, &m.L3TxBps, &m.L3RxBytes, &m.L3TxBytes, &m.L3XFRMErrDelta, &m.L3NFTDropDelta,
-			&m.L4UDPState, &m.L4UDPRTTMs, &m.L4UDPP95Ms, &m.L4UDPLoss,
-			&m.RootCause, &m.RootDetail,
-		); err != nil {
-			return nil, err
-		}
-		out = append(out, m)
+	if total <= maxPoints {
+		return queryAll(s.db, scanMetricSample,
+			"SELECT "+selectMetricCols+" FROM metric_samples WHERE "+where+" ORDER BY ts_ms ASC", args...)
 	}
-	return out, rows.Err()
+	bucketMs := (toMs - fromMs) / int64(maxPoints)
+	if bucketMs < 1 {
+		bucketMs = 1
+	}
+	q := `SELECT MAX(id) AS id, MAX(ts_ms) AS ts_ms, MAX(event_id), MAX(hub_id), site_id, MAX(link_id), MAX(isp_label),
+		` + stateMinSQL("l1_outer_state") + `, MAX(l1_outer_rtt_ms), MAX(l1_outer_loss), MAX(l1_mode),
+		` + stateMinSQL("l2_ike_state") + `, ` + stateMinSQL("l2_child_state") + `, MAX(l2_rekeys_10m),
+		MAX(l3_rx_bps), MAX(l3_tx_bps), MAX(l3_rx_bytes), MAX(l3_tx_bytes), SUM(l3_xfrm_err_delta), SUM(l3_nft_drop_delta),
+		` + stateMinSQL("l4_udp_state") + `, MAX(l4_udp_rtt_ms), MAX(l4_udp_p95_ms), MAX(l4_udp_loss),
+		COALESCE(MAX(CASE WHEN root_cause NOT IN ('', 'HEALTHY') THEN root_cause END), 'HEALTHY'),
+		COALESCE(MAX(CASE WHEN root_cause NOT IN ('', 'HEALTHY') THEN root_detail END), MAX(root_detail))
+		FROM metric_samples WHERE ` + where + `
+		GROUP BY site_id, ((ts_ms - ?) / ?)
+		ORDER BY ts_ms ASC`
+	return queryAll(s.db, scanMetricSample, q, append(args, fromMs, bucketMs)...)
+}
+
+const selectTimelineCols = `id, ts_ms, layer, category, severity, site_id, link_id, source, title, detail_json, root_cause`
+
+func scanTimelineEvent(rows *sql.Rows) (TimelineEvent, error) {
+	var ev TimelineEvent
+	err := rows.Scan(&ev.ID, &ev.TsMs, &ev.Layer, &ev.Category, &ev.Severity, &ev.SiteID, &ev.LinkID, &ev.Source, &ev.Title, &ev.DetailJSON, &ev.RootCause)
+	return ev, err
 }
 
 func (s *Store) InsertTimelineEvent(ev TimelineEvent) error {
@@ -623,47 +707,34 @@ func (s *Store) InsertTimelineEvent(ev TimelineEvent) error {
 	return err
 }
 
-func (s *Store) QueryTimelineEvents(siteID string, fromMs, toMs int64, limit int) ([]TimelineEvent, error) {
+func (s *Store) queryTimelineWhere(siteID string, fromMs, toMs int64, limit int, desc bool) ([]TimelineEvent, error) {
 	if limit <= 0 || limit > 2000 {
 		limit = 500
 	}
 	if toMs <= 0 {
 		toMs = time.Now().UnixMilli() + 60_000
 	}
-	var (
-		rows *sql.Rows
-		err  error
-	)
+	where := "ts_ms >= ? AND ts_ms <= ?"
+	args := []any{fromMs, toMs}
 	if siteID != "" {
-		rows, err = s.db.Query(
-			`SELECT id, ts_ms, layer, category, severity, site_id, link_id, source, title, detail_json, root_cause
-			 FROM timeline_events
-			 WHERE (site_id = ? OR site_id = '') AND ts_ms >= ? AND ts_ms <= ?
-			 ORDER BY ts_ms ASC LIMIT ?`,
-			siteID, fromMs, toMs, limit,
-		)
-	} else {
-		rows, err = s.db.Query(
-			`SELECT id, ts_ms, layer, category, severity, site_id, link_id, source, title, detail_json, root_cause
-			 FROM timeline_events
-			 WHERE ts_ms >= ? AND ts_ms <= ?
-			 ORDER BY ts_ms ASC LIMIT ?`,
-			fromMs, toMs, limit,
-		)
+		where = "(site_id = ? OR site_id = '') AND " + where
+		args = append([]any{siteID}, args...)
 	}
-	if err != nil {
-		return nil, err
+	order := "ts_ms ASC LIMIT ?"
+	if desc {
+		order = "ts_ms DESC, id DESC LIMIT ?"
 	}
-	defer rows.Close()
-	var out []TimelineEvent
-	for rows.Next() {
-		var ev TimelineEvent
-		if err := rows.Scan(&ev.ID, &ev.TsMs, &ev.Layer, &ev.Category, &ev.Severity, &ev.SiteID, &ev.LinkID, &ev.Source, &ev.Title, &ev.DetailJSON, &ev.RootCause); err != nil {
-			return nil, err
-		}
-		out = append(out, ev)
-	}
-	return out, rows.Err()
+	return queryAll(s.db, scanTimelineEvent,
+		"SELECT "+selectTimelineCols+" FROM timeline_events WHERE "+where+" ORDER BY "+order,
+		append(args, limit)...)
+}
+
+func (s *Store) QueryTimelineEvents(siteID string, fromMs, toMs int64, limit int) ([]TimelineEvent, error) {
+	return s.queryTimelineWhere(siteID, fromMs, toMs, limit, false)
+}
+
+func (s *Store) QueryRecentTimelineEvents(siteID string, fromMs, toMs int64, limit int) ([]TimelineEvent, error) {
+	return s.queryTimelineWhere(siteID, fromMs, toMs, limit, true)
 }
 
 // EventSearchFilter controls paginated event log search.
@@ -723,36 +794,32 @@ func (s *Store) SearchTimelineEvents(f EventSearchFilter) ([]TimelineEvent, int,
 	if err := s.db.QueryRow("SELECT COUNT(*) FROM timeline_events"+where, args...).Scan(&total); err != nil {
 		return nil, 0, err
 	}
-
+	if total == 0 {
+		return []TimelineEvent{}, 0, nil
+	}
 	pageArgs := append(append([]any{}, args...), f.Limit, f.Offset)
-	rows, err := s.db.Query(
-		`SELECT id, ts_ms, layer, category, severity, site_id, link_id, source, title, detail_json, root_cause
-		 FROM timeline_events`+where+` ORDER BY ts_ms DESC, id DESC LIMIT ? OFFSET ?`,
-		pageArgs...,
-	)
-	if err != nil {
-		return nil, 0, err
-	}
-	defer rows.Close()
-	out := make([]TimelineEvent, 0)
-	for rows.Next() {
-		var ev TimelineEvent
-		if err := rows.Scan(&ev.ID, &ev.TsMs, &ev.Layer, &ev.Category, &ev.Severity, &ev.SiteID, &ev.LinkID, &ev.Source, &ev.Title, &ev.DetailJSON, &ev.RootCause); err != nil {
-			return nil, 0, err
-		}
-		out = append(out, ev)
-	}
-	return out, total, rows.Err()
+	out, err := queryAll(s.db, scanTimelineEvent,
+		`SELECT `+selectTimelineCols+` FROM timeline_events`+where+` ORDER BY ts_ms DESC, id DESC LIMIT ? OFFSET ?`,
+		pageArgs...)
+	return out, total, err
 }
 
 // PruneOlderThan deletes metric samples and timeline events older than cutoffMs (7-30d retention).
 func (s *Store) PruneOlderThan(cutoffMs int64) (int64, error) {
-	r1, err := s.db.Exec(`DELETE FROM metric_samples WHERE ts_ms < ?`, cutoffMs)
+	tx, err := s.db.Begin()
 	if err != nil {
 		return 0, err
 	}
-	r2, err := s.db.Exec(`DELETE FROM timeline_events WHERE ts_ms < ?`, cutoffMs)
+	defer func() { _ = tx.Rollback() }()
+	r1, err := tx.Exec(`DELETE FROM metric_samples WHERE ts_ms < ?`, cutoffMs)
 	if err != nil {
+		return 0, err
+	}
+	r2, err := tx.Exec(`DELETE FROM timeline_events WHERE ts_ms < ?`, cutoffMs)
+	if err != nil {
+		return 0, err
+	}
+	if err := tx.Commit(); err != nil {
 		return 0, err
 	}
 	n1, _ := r1.RowsAffected()
@@ -761,22 +828,13 @@ func (s *Store) PruneOlderThan(cutoffMs int64) (int64, error) {
 }
 
 func (s *Store) ListAlertRules() ([]AlertRule, error) {
-	rows, err := s.db.Query(`SELECT id, name, enabled, severity, metric, threshold, cooldown_seconds, silenced_until_ms, updated_at FROM alert_rules ORDER BY id ASC`)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	var out []AlertRule
-	for rows.Next() {
+	return queryAll(s.db, func(rows *sql.Rows) (AlertRule, error) {
 		var r AlertRule
 		var en int
-		if err := rows.Scan(&r.ID, &r.Name, &en, &r.Severity, &r.Metric, &r.Threshold, &r.CooldownSeconds, &r.SilencedUntilMs, &r.UpdatedAt); err != nil {
-			return nil, err
-		}
+		err := rows.Scan(&r.ID, &r.Name, &en, &r.Severity, &r.Metric, &r.Threshold, &r.CooldownSeconds, &r.SilencedUntilMs, &r.UpdatedAt)
 		r.Enabled = en != 0
-		out = append(out, r)
-	}
-	return out, rows.Err()
+		return r, err
+	}, `SELECT id, name, enabled, severity, metric, threshold, cooldown_seconds, silenced_until_ms, updated_at FROM alert_rules ORDER BY id ASC`)
 }
 
 func (s *Store) UpsertAlertRule(r AlertRule) error {
@@ -810,25 +868,14 @@ func (s *Store) QueryAlertHistory(limit int) ([]AlertHistoryRecord, error) {
 	if limit <= 0 || limit > 500 {
 		limit = 100
 	}
-	rows, err := s.db.Query(
-		`SELECT id, ts_ms, fingerprint, alert_name, status, severity, source, site_id, root_cause, message, delivered, error
-		 FROM alert_history ORDER BY ts_ms DESC, id DESC LIMIT ?`, limit,
-	)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	var out []AlertHistoryRecord
-	for rows.Next() {
+	return queryAll(s.db, func(rows *sql.Rows) (AlertHistoryRecord, error) {
 		var r AlertHistoryRecord
 		var del int
-		if err := rows.Scan(&r.ID, &r.TsMs, &r.Fingerprint, &r.AlertName, &r.Status, &r.Severity, &r.Source, &r.SiteID, &r.RootCause, &r.Message, &del, &r.Error); err != nil {
-			return nil, err
-		}
+		err := rows.Scan(&r.ID, &r.TsMs, &r.Fingerprint, &r.AlertName, &r.Status, &r.Severity, &r.Source, &r.SiteID, &r.RootCause, &r.Message, &del, &r.Error)
 		r.Delivered = del != 0
-		out = append(out, r)
-	}
-	return out, rows.Err()
+		return r, err
+	}, `SELECT id, ts_ms, fingerprint, alert_name, status, severity, source, site_id, root_cause, message, delivered, error
+		FROM alert_history ORDER BY ts_ms DESC, id DESC LIMIT ?`, limit)
 }
 
 func (s *Store) RecordAudit(operator, remoteIP, action, target, status string, detail any) error {
@@ -848,23 +895,11 @@ func (s *Store) QueryAuditLogs(limit int) ([]AuditLog, error) {
 	if limit <= 0 || limit > 500 {
 		limit = 100
 	}
-	rows, err := s.db.Query(
-		`SELECT id, ts_ms, operator, remote_ip, action, target, status, detail_json
-		 FROM audit_logs ORDER BY ts_ms DESC, id DESC LIMIT ?`, limit,
-	)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	var out []AuditLog
-	for rows.Next() {
+	return queryAll(s.db, func(rows *sql.Rows) (AuditLog, error) {
 		var a AuditLog
-		if err := rows.Scan(&a.ID, &a.TsMs, &a.Operator, &a.RemoteIP, &a.Action, &a.Target, &a.Status, &a.DetailJSON); err != nil {
-			return nil, err
-		}
-		out = append(out, a)
-	}
-	return out, rows.Err()
+		return a, rows.Scan(&a.ID, &a.TsMs, &a.Operator, &a.RemoteIP, &a.Action, &a.Target, &a.Status, &a.DetailJSON)
+	}, `SELECT id, ts_ms, operator, remote_ip, action, target, status, detail_json
+		FROM audit_logs ORDER BY ts_ms DESC, id DESC LIMIT ?`, limit)
 }
 
 func (s *Store) UpsertUser(u User) error {
@@ -901,23 +936,14 @@ func (s *Store) GetUser(username string) (*User, error) {
 }
 
 func (s *Store) ListUsers() ([]User, error) {
-	rows, err := s.db.Query(`SELECT username, role, password_hash, must_change_password, totp_secret, totp_enabled, created_at, updated_at FROM users ORDER BY username ASC`)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	var out []User
-	for rows.Next() {
+	return queryAll(s.db, func(rows *sql.Rows) (User, error) {
 		var u User
 		var mustChange, totpEn int
-		if err := rows.Scan(&u.Username, &u.Role, &u.PasswordHash, &mustChange, &u.TOTPSecret, &totpEn, &u.CreatedAt, &u.UpdatedAt); err != nil {
-			return nil, err
-		}
+		err := rows.Scan(&u.Username, &u.Role, &u.PasswordHash, &mustChange, &u.TOTPSecret, &totpEn, &u.CreatedAt, &u.UpdatedAt)
 		u.MustChangePassword = mustChange != 0
 		u.TOTPEnabled = totpEn != 0
-		out = append(out, u)
-	}
-	return out, rows.Err()
+		return u, err
+	}, `SELECT username, role, password_hash, must_change_password, totp_secret, totp_enabled, created_at, updated_at FROM users ORDER BY username ASC`)
 }
 
 func (s *Store) SetKV(key, value string) error {

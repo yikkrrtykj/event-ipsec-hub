@@ -2,9 +2,9 @@ package installer
 
 import (
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
-	"regexp"
 	"sort"
 	"strconv"
 	"strings"
@@ -31,8 +31,14 @@ var (
 	}
 	ConfigPaths = []string{"/etc/strongswan.conf", "/etc/strongswan.d", "/etc/swanctl"}
 	InstallDirs = []string{filepath.Dir(host.DropIn), filepath.Dir(host.PrivateConf)}
-	pidRE       = regexp.MustCompile(`pid=(\d+),`)
 )
+
+func unitFileMode(p string) uint32 {
+	if p == UnitFiles[0] {
+		return 0o600
+	}
+	return 0o644
+}
 
 // Record captures the persisted owned strongSwan installation metadata.
 type Record struct {
@@ -112,11 +118,7 @@ WantedBy=multi-user.target
 func AssertFiles(rec *Record, missingOK bool) error {
 	files := InstallFiles(rec.Binary)
 	for _, p := range UnitFiles {
-		mode := uint32(0o644)
-		if p == UnitFiles[0] {
-			mode = 0o600
-		}
-		cur, err := secureio.ReadFile(p, mode, secureio.DefaultFileLimit, nil)
+		cur, err := secureio.ReadFile(p, unitFileMode(p), secureio.DefaultFileLimit, nil)
 		if err != nil {
 			if os.IsNotExist(err) && missingOK {
 				continue
@@ -132,11 +134,9 @@ func AssertFiles(rec *Record, missingOK bool) error {
 
 func VendorPlugins() (map[string]string, error) {
 	dir := "/etc/strongswan.d/charon"
-	fd, err := secureio.TrustedDir(dir, nil)
-	if err != nil {
+	if err := secureio.VerifyTrustedDir(dir, nil); err != nil {
 		return nil, err
 	}
-	_ = os.NewFile(uintptr(fd), dir).Close()
 	entries, err := filepath.Glob(filepath.Join(dir, "*.conf"))
 	if err != nil {
 		return nil, secureio.Stop("Could not inspect strongSwan charon plugins.")
@@ -224,11 +224,8 @@ func VerifyInstallSource(h host.Runner, retained *Record, pkgState map[string]ho
 			return secureio.Stop("Retained package versions or states differ from the committed install.")
 		}
 	}
-	frag, _ := h.Service(host.Unit, "FragmentPath")
-	ufState, _ := h.Service(host.Unit, "UnitFileState")
-	dropins, _ := h.Service(host.Unit, "DropInPaths")
-	needReload, _ := h.Service(host.Unit, "NeedDaemonReload")
-	if !host.VendorUnits[frag] || ufState != "disabled" || dropins != "" || needReload != "no" {
+	sp, _ := h.ServiceProps(host.Unit, "FragmentPath", "UnitFileState", "DropInPaths", "NeedDaemonReload")
+	if !host.VendorUnits[sp["FragmentPath"]] || sp["UnitFileState"] != "disabled" || sp["DropInPaths"] != "" || sp["NeedDaemonReload"] != "no" {
 		return secureio.Stop("The retained strongSwan unit is no longer the disabled distribution unit.")
 	}
 
@@ -283,7 +280,7 @@ func InstallPackages(h host.Runner, rec *Record) error {
 		expected[k] = host.PackageInfo{Version: ver, Status: "ii "}
 	}
 	audit, err := h.Command("Package audit", []string{"dpkg", "--audit"}, nil, nil, 30*time.Second, false)
-	if err != nil || strings.TrimSpace(audit) != "" || !equalPkgState(after, expected) {
+	if err != nil || strings.TrimSpace(audit) != "" || !maps.Equal(after, expected) {
 		return secureio.Stop("The full dpkg state differs from the preflight plan.")
 	}
 	return nil
@@ -298,11 +295,7 @@ func Activate(h host.Runner, rec *Record) error {
 	}
 	files := InstallFiles(rec.Binary)
 	for _, p := range UnitFiles {
-		mode := uint32(0o644)
-		if p == UnitFiles[0] {
-			mode = 0o600
-		}
-		if err := secureio.AtomicWrite(p, files[p], mode); err != nil {
+		if err := secureio.AtomicWrite(p, files[p], unitFileMode(p)); err != nil {
 			return err
 		}
 	}
@@ -332,14 +325,13 @@ func Deactivate(h host.Runner, rec *Record) error {
 			ownedFiles[p] = true
 		}
 	}
-	if ls, _ := h.Service(host.Unit, "LoadState"); ls == "loaded" {
-		dropins, _ := h.Service(host.Unit, "DropInPaths")
+	if sp, _ := h.ServiceProps(host.Unit, "LoadState", "DropInPaths", "FragmentPath", "MainPID", "ActiveState", "UnitFileState"); sp["LoadState"] == "loaded" {
+		dropins := sp["DropInPaths"]
 		if dropins == host.DropIn && ownedFiles[host.DropIn] {
-			frag, _ := h.Service(host.Unit, "FragmentPath")
-			if !host.VendorUnits[frag] {
+			if !host.VendorUnits[sp["FragmentPath"]] {
 				return secureio.Stop("The strongSwan unit cannot be proven owned for cleanup.")
 			}
-			pidStr, _ := h.Service(host.Unit, "MainPID")
+			pidStr := sp["MainPID"]
 			dev, ino, hasSock, err := viciSocketIdentity()
 			if err != nil {
 				return err
@@ -352,19 +344,8 @@ func Deactivate(h host.Runner, rec *Record) error {
 			}
 			if hasSock {
 				listeners, err := h.VICIListeners()
-				if err != nil || pidStr == "0" || len(listeners) == 0 {
+				if err != nil || pidStr == "0" || !host.HasExclusiveSocketPID(listeners, pidStr) {
 					return secureio.Stop("VICI socket ownership cannot be proven for cleanup.")
-				}
-				for _, line := range listeners {
-					ms := pidRE.FindAllStringSubmatch(line, -1)
-					if len(ms) == 0 {
-						return secureio.Stop("VICI socket ownership cannot be proven for cleanup.")
-					}
-					for _, m := range ms {
-						if m[1] != pidStr {
-							return secureio.Stop("VICI socket ownership cannot be proven for cleanup.")
-						}
-					}
 				}
 			}
 			if _, err := h.Command("Stop owned daemon", []string{"systemctl", "stop", host.Unit}, nil, nil, 30*time.Second, true); err != nil {
@@ -387,20 +368,16 @@ func Deactivate(h host.Runner, rec *Record) error {
 				return err
 			}
 		} else {
-			act, _ := h.Service(host.Unit, "ActiveState")
-			uf, _ := h.Service(host.Unit, "UnitFileState")
-			if dropins != "" || act != "inactive" || uf != "disabled" {
+			if dropins != "" || sp["ActiveState"] != "inactive" || sp["UnitFileState"] != "disabled" {
 				return secureio.Stop("Daemon ownership cannot be proven for cleanup.")
 			}
 		}
 	}
 
 	for _, unit := range []string{Restore, Guard} {
-		if ls, _ := h.Service(unit, "LoadState"); ls == "loaded" {
+		if sp, _ := h.ServiceProps(unit, "LoadState", "FragmentPath", "DropInPaths"); sp["LoadState"] == "loaded" {
 			p := filepath.Join(UnitDir, unit)
-			frag, _ := h.Service(unit, "FragmentPath")
-			dropins, _ := h.Service(unit, "DropInPaths")
-			if !ownedFiles[p] || frag != p || dropins != "" {
+			if !ownedFiles[p] || sp["FragmentPath"] != p || sp["DropInPaths"] != "" {
 				return secureio.Stop("A boot service cannot be proven owned for cleanup.")
 			}
 			if _, err := h.Command("Disable project boot unit", []string{"systemctl", "disable", "--now", unit}, nil, nil, 30*time.Second, true); err != nil {
@@ -437,16 +414,4 @@ func Deactivate(h host.Runner, rec *Record) error {
 		}
 	}
 	return nil
-}
-
-func equalPkgState(a, b map[string]host.PackageInfo) bool {
-	if len(a) != len(b) {
-		return false
-	}
-	for k, v := range a {
-		if bv, ok := b[k]; !ok || bv != v {
-			return false
-		}
-	}
-	return true
 }

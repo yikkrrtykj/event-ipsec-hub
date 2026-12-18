@@ -21,26 +21,19 @@ type fakeAgent struct {
 }
 
 func (f *fakeAgent) Call(_ context.Context, method string, _ any, out any) error {
+	payload := map[string]any{"status": "PASS"}
 	switch method {
-	case "agent.ping":
-		b, _ := json.Marshal(map[string]any{"status": "PASS"})
-		return json.Unmarshal(b, out)
 	case "secret.read_for_export":
-		b, _ := json.Marshal(map[string]any{"psk": f.psk})
-		return json.Unmarshal(b, out)
+		payload = map[string]any{"psk": f.psk}
 	case "alert.save_channel":
-		b, _ := json.Marshal(map[string]any{"status": "PASS", "configured": true, "enabled": true, "masked_url": "https://open.feishu.cn/open-apis/bot/v2/hook/aaaa****zzzz", "has_secret": true})
-		return json.Unmarshal(b, out)
+		payload = map[string]any{"status": "PASS", "configured": true, "enabled": true, "masked_url": "https://open.feishu.cn/open-apis/bot/v2/hook/aaaa****zzzz", "has_secret": true}
 	case "hub.tunnel_diagnostics":
-		b, _ := json.Marshal(map[string]any{"site_id": "ob-venue-1", "ike_state": 1, "child_state": 1, "swanctl_sas": "ESTABLISHED", "strongswan_logs": "IKE_SA established"})
-		return json.Unmarshal(b, out)
+		payload = map[string]any{"site_id": "ob-venue-1", "ike_state": 1, "child_state": 1, "swanctl_sas": "ESTABLISHED", "strongswan_logs": "IKE_SA established"}
 	case "hub.probe_ping":
-		b, _ := json.Marshal(map[string]any{"status": "PASS", "site_id": "ob-venue-1", "target": "169.254.201.2", "source_ip": "169.254.201.1", "xfrm_interface": "ivp000000ca", "count": 3, "loss_pct": 0.0, "avg_rtt_ms": 12.5, "raw_output": "3 packets transmitted, 3 received"})
-		return json.Unmarshal(b, out)
-	default:
-		b, _ := json.Marshal(map[string]any{"status": "PASS"})
-		return json.Unmarshal(b, out)
+		payload = map[string]any{"status": "PASS", "site_id": "ob-venue-1", "target": "169.254.201.2", "source_ip": "169.254.201.1", "xfrm_interface": "ivp000000ca", "count": 3, "loss_pct": 0.0, "avg_rtt_ms": 12.5, "raw_output": "3 packets transmitted, 3 received"}
 	}
+	b, _ := json.Marshal(payload)
+	return json.Unmarshal(b, out)
 }
 
 func TestSecurityPrimitivesTLSAuthTOTPAndAllowlist(t *testing.T) {
@@ -149,6 +142,14 @@ func TestWebAPIEndToEndLoginProfileExportAndTimeline(t *testing.T) {
 	_ = json.NewDecoder(resp.Body).Decode(&exp1)
 	if resp.StatusCode != http.StatusOK || !strings.Contains(exp1["content"].(string), "<SEND_SEPARATELY>") {
 		t.Fatalf("expected redacted tencent export, got %d %+v", resp.StatusCode, exp1)
+	}
+
+	// Wrong confirmation password rejected; omitted confirm_password still works for UI
+	resp = postJSON("/api/v1/profiles/esports-multi-ob-hillstone/export-peer", map[string]any{
+		"site_id": "ob-venue-1", "format": "tencent-json", "include_psk": true, "confirm_password": "wrong-password",
+	})
+	if resp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("expected 401 on wrong confirm_password, got %d", resp.StatusCode)
 	}
 
 	resp = postJSON("/api/v1/profiles/esports-multi-ob-hillstone/export-peer", map[string]any{

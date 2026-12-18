@@ -16,12 +16,6 @@ import (
 	"github.com/yikkrrtykj/event-ipsec-hub/internal/profile"
 )
 
-const DefaultFileLimit = 2 * 1024 * 1024
-
-func ModePtr(m uint32) *uint32 {
-	return &m
-}
-
 // TrustedDir walks path component-by-component from / with O_NOFOLLOW|O_DIRECTORY,
 // verifying root ownership and no group/world write permissions on every segment.
 func TrustedDir(path string, expectedMode *uint32) (int, error) {
@@ -79,6 +73,15 @@ func TrustedDir(path string, expectedMode *uint32) (int, error) {
 	return fd, nil
 }
 
+func VerifyTrustedDir(path string, expectedMode *uint32) error {
+	fd, err := TrustedDir(path, expectedMode)
+	if err != nil {
+		return err
+	}
+	_ = unix.Close(fd)
+	return nil
+}
+
 func SyncDir(path string) error {
 	fd, err := TrustedDir(path, nil)
 	if err != nil {
@@ -121,12 +124,7 @@ func MakeDirectory(path string, mode uint32) error {
 	}
 	_ = unix.Fsync(fd)
 
-	checkFD, err := TrustedDir(path, &mode)
-	if err != nil {
-		return err
-	}
-	_ = unix.Close(checkFD)
-	return nil
+	return VerifyTrustedDir(path, &mode)
 }
 
 func ReadFile(path string, mode uint32, limit int64, parentMode *uint32) ([]byte, error) {

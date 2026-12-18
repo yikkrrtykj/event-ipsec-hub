@@ -278,17 +278,20 @@ func IsIPAllowed(remoteAddr string, allowlist []string) bool {
 		if entry == "" {
 			continue
 		}
-		if strings.Contains(entry, "/") {
-			if pref, err := netip.ParsePrefix(entry); err == nil && pref.Contains(addr) {
+		if pref, err := netip.ParsePrefix(entry); err == nil {
+			if pref.Contains(addr) {
 				return true
 			}
-		} else {
-			if a, err := netip.ParseAddr(entry); err == nil && a == addr {
-				return true
-			}
+		} else if a, err := netip.ParseAddr(entry); err == nil && a == addr {
+			return true
 		}
 	}
 	return false
+}
+
+func isLoopbackAddr(remoteAddr string) bool {
+	addr, err := netip.ParseAddr(extractClientIP(remoteAddr))
+	return err == nil && addr.IsLoopback()
 }
 
 func extractClientIP(remoteAddr string) string {

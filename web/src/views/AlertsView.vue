@@ -19,6 +19,13 @@ const feishuURL = ref('')
 const feishuSecret = ref('')
 const errMsg = ref('')
 
+const applyChannelMeta = (res: any) => ({
+  configured: Boolean(res.configured),
+  enabled: Boolean(res.enabled),
+  masked_url: res.masked_url || '',
+  has_secret: Boolean(res.has_secret)
+})
+
 async function load() {
   const [r1, r2, r3] = await Promise.all([
     api('/api/v1/alerts/rules'),
@@ -27,12 +34,7 @@ async function load() {
   ])
   rules.value = r1.rules || []
   history.value = r2.history || []
-  channelMeta.value = {
-    configured: Boolean(r3.configured),
-    enabled: Boolean(r3.enabled),
-    masked_url: r3.masked_url || '',
-    has_secret: Boolean(r3.has_secret)
-  }
+  channelMeta.value = applyChannelMeta(r3)
   if (channelMeta.value.configured) {
     feishuEnabled.value = channelMeta.value.enabled
   }
@@ -50,12 +52,7 @@ async function saveChannel() {
         keep_secret: feishuSecret.value === ''
       })
     })
-    channelMeta.value = {
-      configured: Boolean(res.configured),
-      enabled: Boolean(res.enabled),
-      masked_url: res.masked_url || '',
-      has_secret: Boolean(res.has_secret)
-    }
+    channelMeta.value = applyChannelMeta(res)
     feishuURL.value = ''
     feishuSecret.value = ''
     toast.success(t('msgChannelSaved'))
@@ -120,7 +117,7 @@ onMounted(load)
         <h3 style="margin: 0;">{{ t('feishuTitle') }}</h3>
         <StatusDot
           :state="channelMeta.configured && channelMeta.enabled ? 'ok' : 'unknown'"
-          :label="channelMeta.configured ? t('feishuConfigured') : t('feishuNotConfigured')"
+          :label="channelMeta.configured ? t('pskConfigured') : t('feishuNotConfigured')"
         />
         <span v-if="channelMeta.masked_url" class="code-chip">{{ channelMeta.masked_url }}</span>
       </div>
@@ -163,7 +160,7 @@ onMounted(load)
             <th>{{ t('colMetric') }}</th>
             <th>{{ t('colThreshold') }}</th>
             <th>{{ t('colCooldown') }}</th>
-            <th>{{ t('colSeverity') }}</th>
+            <th>{{ t('colLevel') }}</th>
             <th>{{ t('colAction') }}</th>
           </tr>
         </thead>

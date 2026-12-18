@@ -3,10 +3,14 @@ package secureio
 import (
 	"bytes"
 	"encoding/json"
+	"os"
+	"path/filepath"
 	"regexp"
 
 	"github.com/yikkrrtykj/event-ipsec-hub/internal/manifest"
 )
+
+const DefaultFileLimit = 2 * 1024 * 1024
 
 var (
 	secretRefRE = regexp.MustCompile(`^file:/etc/ipsecvpn/secrets/[A-Za-z0-9][A-Za-z0-9_.-]{0,95}$`)
@@ -25,11 +29,13 @@ func MarshalRecord(payload any) ([]byte, error) {
 	if err != nil {
 		return nil, Stop("Could not serialize state record.")
 	}
-	env := Envelope{
-		Payload: payload,
+	out, err := json.Marshal(struct {
+		Payload json.RawMessage `json:"payload"`
+		SHA256  string          `json:"sha256"`
+	}{
+		Payload: json.RawMessage(canon),
 		SHA256:  manifest.Digest(canon),
-	}
-	out, err := manifest.CanonicalJSON(env)
+	})
 	if err != nil {
 		return nil, Stop("Could not serialize state envelope.")
 	}
@@ -57,11 +63,53 @@ func UnmarshalRecord(raw []byte) (any, error) {
 	if err := dec.Decode(&payload); err != nil {
 		return nil, Stop("A persisted state record is unreadable.")
 	}
-	canon, err := manifest.CanonicalJSON(payload)
+	canon, err := json.Marshal(payload)
 	if err != nil || manifest.Digest(canon) != expectedSHA {
 		return nil, Stop("A persisted state record failed its integrity check.")
 	}
 	return payload, nil
+}
+
+// WriteJSONAtomic safely writes v as pretty-printed JSON via a private temp file and atomic rename.
+func WriteJSONAtomic(path string, v any, dirMode, fileMode os.FileMode) error {
+	dir := filepath.Dir(path)
+	if dir != "" && dir != "." {
+		if err := os.MkdirAll(dir, dirMode); err != nil {
+			return err
+		}
+	}
+	data, err := json.MarshalIndent(v, "", "  ")
+	if err != nil {
+		return err
+	}
+	data = append(data, '\n')
+	tmp, err := os.CreateTemp(dir, "."+filepath.Base(path)+".tmp-*")
+	if err != nil {
+		return err
+	}
+	tmpName := tmp.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmpName)
+		}
+	}()
+	if err := tmp.Chmod(fileMode); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if _, err := tmp.Write(data); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	if err := os.Rename(tmpName, path); err != nil {
+		return err
+	}
+	cleanup = false
+	return nil
 }
 
 // ValidateSecretRef checks that an IKE key reference points inside /etc/ipsecvpn/secrets/.

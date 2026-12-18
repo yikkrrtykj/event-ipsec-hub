@@ -169,7 +169,7 @@ func TestUDPFrameWireFormatAndRoundTrip(t *testing.T) {
 	}()
 	<-ready
 
-	receipts, err := ProbeUDP(key, probeAddr, respAddr, 2, 500*time.Millisecond)
+	receipts, err := ProbeUDP(ctx, key, probeAddr, respAddr, 2, 500*time.Millisecond)
 	if err != nil || len(receipts) != 2 {
 		t.Fatalf("ProbeUDP failed: receipts=%+v err=%v", receipts, err)
 	}
@@ -180,6 +180,10 @@ func TestUDPFrameWireFormatAndRoundTrip(t *testing.T) {
 
 func TestParsersAndPrometheusMetrics(t *testing.T) {
 	pingOut := "3 packets transmitted, 2 received, 33.3333% packet loss, time 402ms\nrtt min/avg/max/mdev = 24.100/26.500/29.200/1.500 ms\n"
+	stats := ParsePingStats(pingOut)
+	if !stats.OK || stats.AvgMs < 26 || stats.AvgMs > 27 || stats.MaxMs < 29 || stats.MdevMs < 1 || stats.Loss < 0.33 || stats.Loss > 0.34 {
+		t.Fatalf("unexpected ParsePingStats: %+v", stats)
+	}
 	rtt, loss, ok := ParsePingOutput(pingOut)
 	if !ok || rtt < 26 || rtt > 27 || loss < 0.33 || loss > 0.34 {
 		t.Fatalf("unexpected ParsePingOutput: rtt=%f loss=%f ok=%v", rtt, loss, ok)
